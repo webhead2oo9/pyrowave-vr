@@ -162,6 +162,9 @@ public:
 	// `layout` must outlive the parser.
 	void init(const BlockLayout *layout);
 
+	// Attaches `layout` without allocating per-packet buffers, for callers that only use parse_frame().
+	void init_layout_only(const BlockLayout *layout_) { layout = layout_; }
+
 	// Routes parser diagnostics to the owning decoder's message sink instead of stderr.
 	void set_log_callback(LogCallback cb, void *userdata)
 	{
@@ -172,6 +175,12 @@ public:
 	void clear();
 
 	bool push_packet(const void *data, size_t size);
+
+	// Parses and validates a complete single-frame access unit into caller-supplied
+	// `offsets_out` (`layout->block_count_32x32` entries), indexing directly into
+	// `data` without copying payload bytes. Returns true iff the bitstream is valid
+	// and complete (matching push_packet() + decode_is_ready(false)).
+	bool parse_frame(const void *data, size_t size, uint32_t *offsets_out, size_t offsets_count) const;
 
 	bool decode_is_ready(bool allow_partial_frame) const;
 

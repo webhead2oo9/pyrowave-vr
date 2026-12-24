@@ -325,6 +325,62 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
                                    pyrowave_mtl_command_buffer command_buffer,
                                    const pyrowave_gpu_buffers *buffers);
 
+// Standalone CPU frame parser for pre-parsing complete access units off the GPU
+// submission queue, and multi-stream batched GPU decoding sharing one concurrent
+// compute encoder (all streams' dequant followed by level-interleaved iDWT).
+typedef struct pyrowave_frame_parser_opaque *pyrowave_frame_parser;
+
+typedef struct pyrowave_frame_parser_create_info
+{
+	int width;
+	int height;
+	pyrowave_chroma_subsampling chroma;
+	pyrowave_message_cb message_callback;
+	void *message_userdata;
+} pyrowave_frame_parser_create_info;
+
+PYROWAVE_PUBLIC_API pyrowave_result
+pyrowave_frame_parser_create(const pyrowave_frame_parser_create_info *info,
+                             pyrowave_frame_parser *parser);
+
+PYROWAVE_PUBLIC_API void
+pyrowave_frame_parser_destroy(pyrowave_frame_parser parser);
+
+PYROWAVE_PUBLIC_API size_t
+pyrowave_frame_parser_block_count(pyrowave_frame_parser parser);
+
+// Parses and validates a complete single-frame access unit in-place without copying the
+// payload. Writes `block_count` word offsets into `offsets_out`, indexing directly into
+// `data` (which is uploaded verbatim as the payload buffer, with 16 bytes of zeroed
+// trailing padding). Returns PYROWAVE_SUCCESS iff the bitstream is valid and complete.
+PYROWAVE_PUBLIC_API pyrowave_result
+pyrowave_frame_parser_parse(pyrowave_frame_parser parser,
+                            const void *data, size_t size,
+                            uint32_t *offsets_out, size_t offsets_count);
+
+typedef struct pyrowave_decode_batch_item
+{
+	pyrowave_decoder decoder;
+	pyrowave_gpu_buffers buffers;
+	// Optional pre-parsed frame from pyrowave_frame_parser_parse() over the exact same
+	// `payload` bytes (`payload_bytes`). Every non-sentinel offset must index a valid
+	// coded block within `payload`. When offsets is NULL, reads from decoder's internal
+	// BitstreamParser (populated via pyrowave_decoder_push_packet).
+	const uint32_t *offsets;
+	size_t offset_count;
+	const void *payload;
+	size_t payload_bytes;
+} pyrowave_decode_batch_item;
+
+// Encodes GPU decode for `count` distinct decoders on the same device into one shared
+// concurrent compute encoder (all streams' dequant, then level-interleaved iDWT).
+// Each item must also supply distinct output textures in `buffers.planes` so concurrent
+// writes across streams do not race.
+PYROWAVE_PUBLIC_API pyrowave_result
+pyrowave_decoder_decode_gpu_batch(pyrowave_mtl_command_buffer command_buffer,
+                                  const pyrowave_decode_batch_item *items,
+                                  size_t count);
+
 #ifdef __cplusplus
 }
 #endif

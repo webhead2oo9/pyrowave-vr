@@ -75,6 +75,12 @@ struct pyrowave_decoder_opaque
 	size_t next_upload_slot = 0;
 };
 
+struct pyrowave_frame_parser_opaque
+{
+	BlockLayout layout;
+	BitstreamParser parser;
+};
+
 namespace
 {
 // Overallocates so that a steadily sized stream stops reallocating.
@@ -163,52 +169,43 @@ void encode_idwt_dispatch(pyrowave_decoder decoder, id<MTLComputeCommandEncoder>
 	      threadsPerThreadgroup:MTLSizeMake(IdwtThreadgroupSize, 1, 1)];
 }
 
-void encode_idwt(pyrowave_decoder decoder, id<MTLComputeCommandEncoder> enc,
-                 id<MTLTexture> const planes[3])
+void encode_idwt_level(pyrowave_decoder decoder, id<MTLComputeCommandEncoder> enc,
+                       id<MTLTexture> const planes[3], int input_level)
 {
 	auto &layout = decoder->layout;
 	const bool chroma_420 = layout.chroma == ChromaSubsampling::Chroma420;
 
-	for (int input_level = DecompositionLevels - 1; input_level >= 0; input_level--)
+	IdwtPush push = {};
+	// The shader transposes on load, so resolution is swapped here.
+	push.resolution[0] = layout.level_height(input_level);
+	push.resolution[1] = layout.level_width(input_level);
+	push.inv_resolution[0] = 1.0f / float(push.resolution[0]);
+	push.inv_resolution[1] = 1.0f / float(push.resolution[1]);
+
+	if (input_level == 0)
 	{
-		// Levels are a dependent chain: this one reads the LL band the previous
-		// one produced. Within a level the three components are independent, so
-		// the encoder runs concurrently and only the level boundaries barrier.
-		if (input_level != DecompositionLevels - 1)
-			[enc memoryBarrierWithScope:MTLBarrierScopeTextures];
-
-		IdwtPush push = {};
-		// The shader transposes on load, so resolution is swapped here.
-		push.resolution[0] = layout.level_height(input_level);
-		push.resolution[1] = layout.level_width(input_level);
-		push.inv_resolution[0] = 1.0f / float(push.resolution[0]);
-		push.inv_resolution[1] = 1.0f / float(push.resolution[1]);
-
-		if (input_level == 0)
+		// Final level writes the output planes directly. Under 420 the chroma
+		// planes were already finished one level earlier.
+		const int components = chroma_420 ? 1 : NumComponents;
+		for (int c = 0; c < components; c++)
 		{
-			// Final level writes the output planes directly. Under 420 the chroma
-			// planes were already finished one level earlier.
-			const int components = chroma_420 ? 1 : NumComponents;
-			for (int c = 0; c < components; c++)
-			{
-				encode_idwt_dispatch(decoder, enc, push,
-				                     decoder->wavelet.component_layer_views[c][input_level],
-				                     planes[c], true);
-			}
+			encode_idwt_dispatch(decoder, enc, push,
+			                     decoder->wavelet.component_layer_views[c][input_level],
+			                     planes[c], true);
 		}
-		else
+	}
+	else
+	{
+		for (int c = 0; c < NumComponents; c++)
 		{
-			for (int c = 0; c < NumComponents; c++)
-			{
-				const bool final_chroma = chroma_420 && c != 0 && input_level == 1;
-				id<MTLTexture> output = final_chroma ?
-				                       planes[c] :
-				                       decoder->wavelet.component_ll_views[c][input_level - 1];
+			const bool final_chroma = chroma_420 && c != 0 && input_level == 1;
+			id<MTLTexture> output = final_chroma ?
+			                       planes[c] :
+			                       decoder->wavelet.component_ll_views[c][input_level - 1];
 
-				encode_idwt_dispatch(decoder, enc, push,
-				                     decoder->wavelet.component_layer_views[c][input_level],
-				                     output, final_chroma);
-			}
+			encode_idwt_dispatch(decoder, enc, push,
+			                     decoder->wavelet.component_layer_views[c][input_level],
+			                     output, final_chroma);
 		}
 	}
 }
@@ -327,46 +324,123 @@ bool pyrowave_decoder_decode_is_ready_with_sideband(pyrowave_decoder decoder, bo
 	                                       active_block_mask, word_count);
 }
 
-pyrowave_result pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
-                                                   pyrowave_mtl_command_buffer command_buffer,
-                                                   const pyrowave_gpu_buffers *buffers)
+pyrowave_result pyrowave_decoder_decode_gpu_batch(pyrowave_mtl_command_buffer command_buffer,
+                                                  const pyrowave_decode_batch_item *items,
+                                                  size_t count)
 {
-	if (!decoder || !command_buffer || !buffers)
+	if (!command_buffer || !items || count == 0)
 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
 
-	auto &layout = decoder->layout;
-	auto *device = decoder->device;
-
-	id<MTLTexture> planes[3];
-	const int chroma_width = layout.chroma == ChromaSubsampling::Chroma420 ?
-	                         layout.width / 2 : layout.width;
-	const int chroma_height = layout.chroma == ChromaSubsampling::Chroma420 ?
-	                          layout.height / 2 : layout.height;
-
-	for (int i = 0; i < 3; i++)
+	pyrowave_device device = nullptr;
+	struct ResolvedItem
 	{
-		planes[i] = (__bridge id<MTLTexture>)(buffers->planes[i]);
-		const int expected_width = i == 0 ? layout.width : chroma_width;
-		const int expected_height = i == 0 ? layout.height : chroma_height;
-		if (!validate_plane(device, planes[i], i, expected_width, expected_height))
-			return PYROWAVE_ERROR_INVALID_ARGUMENT;
+		pyrowave_decoder decoder = nullptr;
+		id<MTLTexture> planes[3] = {};
+		const uint32_t *offsets = nullptr;
+		size_t offset_count = 0;
+		const void *payload = nullptr;
+		size_t payload_bytes = 0;
+		bool use_internal_parser = false;
+		UploadSlot *slot = nullptr;
+	};
+	constexpr size_t InlineBatchCapacity = 4;
+	ResolvedItem inline_resolved[InlineBatchCapacity];
+	std::vector<ResolvedItem> heap_resolved;
+	ResolvedItem *resolved = inline_resolved;
+	if (count > InlineBatchCapacity)
+	{
+		heap_resolved.resize(count);
+		resolved = heap_resolved.data();
 	}
 
-	const auto &offsets = decoder->parser.dequant_offsets();
-	const auto &payload = decoder->parser.payload();
+	for (size_t i = 0; i < count; i++)
+	{
+		const auto &item = items[i];
+		auto &dst = resolved[i];
+		if (!item.decoder)
+			return PYROWAVE_ERROR_INVALID_ARGUMENT;
 
-	const size_t offsets_size = offsets.size() * sizeof(uint32_t);
-	// The dequant shader can read slightly past the end of the payload, so pad.
-	const size_t payload_size = payload.size() * sizeof(uint32_t) + 16;
+		if (i == 0)
+			device = item.decoder->device;
+		else if (item.decoder->device != device)
+			return PYROWAVE_ERROR_INVALID_ARGUMENT;
 
-	auto *slot = acquire_upload_slot(decoder, offsets_size, payload_size);
-	if (!slot)
-		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+		// Distinct decoders are required so concurrent passes never race on the same wavelet pyramid.
+		for (size_t j = 0; j < i; j++)
+		{
+			if (resolved[j].decoder == item.decoder)
+				return PYROWAVE_ERROR_INVALID_ARGUMENT;
+		}
 
-	if (offsets_size)
-		memcpy(slot->offsets.contents, offsets.data(), offsets_size);
-	if (!payload.empty())
-		memcpy(slot->payload.contents, payload.data(), payload.size() * sizeof(uint32_t));
+		dst.decoder = item.decoder;
+		const auto &layout = item.decoder->layout;
+		const int chroma_width = layout.chroma == ChromaSubsampling::Chroma420 ?
+		                         layout.width / 2 : layout.width;
+		const int chroma_height = layout.chroma == ChromaSubsampling::Chroma420 ?
+		                          layout.height / 2 : layout.height;
+
+		for (int p = 0; p < 3; p++)
+		{
+			dst.planes[p] = (__bridge id<MTLTexture>)(item.buffers.planes[p]);
+			const int expected_width = p == 0 ? layout.width : chroma_width;
+			const int expected_height = p == 0 ? layout.height : chroma_height;
+			if (!validate_plane(device, dst.planes[p], p, expected_width, expected_height))
+				return PYROWAVE_ERROR_INVALID_ARGUMENT;
+		}
+
+		if (item.offsets)
+		{
+			if (item.offset_count != size_t(layout.block_count_32x32) ||
+			    (item.payload_bytes != 0 && !item.payload) ||
+			    (item.payload_bytes & 3u) != 0)
+				return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+			const size_t payload_words = item.payload_bytes / sizeof(uint32_t);
+			for (size_t k = 0; k < item.offset_count; k++)
+			{
+				const uint32_t o = item.offsets[k];
+				if (o != UINT32_MAX && (payload_words < 2 || size_t(o) > payload_words - 2))
+					return PYROWAVE_ERROR_INVALID_ARGUMENT;
+			}
+
+			dst.offsets = item.offsets;
+			dst.offset_count = item.offset_count;
+			dst.payload = item.payload;
+			dst.payload_bytes = item.payload_bytes;
+			dst.use_internal_parser = false;
+		}
+		else
+		{
+			if (item.offset_count != 0 || item.payload || item.payload_bytes != 0)
+				return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+			const auto &offsets = item.decoder->parser.dequant_offsets();
+			const auto &payload = item.decoder->parser.payload();
+			dst.offsets = offsets.data();
+			dst.offset_count = offsets.size();
+			dst.payload = payload.data();
+			dst.payload_bytes = payload.size() * sizeof(uint32_t);
+			dst.use_internal_parser = true;
+		}
+	}
+
+	for (size_t i = 0; i < count; i++)
+	{
+		auto &dst = resolved[i];
+		const size_t offsets_size = dst.offset_count * sizeof(uint32_t);
+		// The dequant shader can read slightly past the end of the payload, so pad.
+		const size_t payload_size = dst.payload_bytes + 16;
+
+		dst.slot = acquire_upload_slot(dst.decoder, offsets_size, payload_size);
+		if (!dst.slot)
+			return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+
+		if (offsets_size)
+			memcpy(dst.slot->offsets.contents, dst.offsets, offsets_size);
+		if (dst.payload_bytes)
+			memcpy(dst.slot->payload.contents, dst.payload, dst.payload_bytes);
+		memset(static_cast<uint8_t *>(dst.slot->payload.contents) + dst.payload_bytes, 0, 16);
+	}
 
 	auto *cmd = (__bridge id<MTLCommandBuffer>)(command_buffer);
 
@@ -374,38 +448,105 @@ pyrowave_result pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
 	// as a whole would be meaningless: it is the caller's and may carry other work.
 	auto batch = device->timestamps->begin_batch();
 
-	// Every dequant dispatch writes a distinct (component, level, band) region of
-	// the pyramid and none reads another's output, so they can all run at once. A
-	// serial encoder would barrier between all ~42, but the cost is underutilization
-	// rather than barrier latency: each dispatch is far too small to fill the GPU on
-	// its own, which is why this pays at low resolution and not at 1080p 4:4:4.
-	auto dequant_enc = begin_compute_pass(cmd, MTLDispatchTypeConcurrent, batch.get(), "decode dequant");
-	if (!dequant_enc)
+	// Run all streams' dequant and level-interleaved iDWT in one concurrent compute
+	// encoder with DecompositionLevels texture barriers (1 after dequant, then 1
+	// before each subsequent iDWT level). Eliminating per-stream and dequant->idwt
+	// encoder boundaries cuts command-processor overhead and preemption windows.
+	auto enc = begin_compute_pass(cmd, MTLDispatchTypeConcurrent, batch.get(), "decode");
+	if (!enc)
 		return PYROWAVE_ERROR_GENERIC;
 
-	dequant_enc.label = @("pyrowave dequant");
-	encode_dequant(decoder, dequant_enc, slot);
-	[dequant_enc endEncoding];
+	// Once work is recorded into `cmd`, retain every slot until `cmd` finishes.
+	for (size_t i = 0; i < count; i++)
+		resolved[i].slot->consumer = cmd;
 
-	// The iDWT is a dependent chain across levels, but the three components within
-	// a level are independent, so this is also concurrent with explicit barriers
-	// at the level boundaries only. Ordering against the dequant work above comes
-	// from the encoder boundary, which Metal tracks automatically.
-	auto idwt_enc = begin_compute_pass(cmd, MTLDispatchTypeConcurrent, batch.get(), "decode idwt");
-	if (!idwt_enc)
-		return PYROWAVE_ERROR_GENERIC;
+	enc.label = @("pyrowave decode");
+	for (size_t i = 0; i < count; i++)
+		encode_dequant(resolved[i].decoder, enc, resolved[i].slot);
 
-	idwt_enc.label = @("pyrowave idwt");
-	encode_idwt(decoder, idwt_enc, planes);
-	[idwt_enc endEncoding];
+	for (int input_level = DecompositionLevels - 1; input_level >= 0; input_level--)
+	{
+		[enc memoryBarrierWithScope:MTLBarrierScopeTextures];
+
+		for (size_t i = 0; i < count; i++)
+			encode_idwt_level(resolved[i].decoder, enc, resolved[i].planes, input_level);
+	}
+	[enc endEncoding];
 
 	if (batch)
 		batch->submit(cmd);
 
-	// Retained until this slot comes round again, so its buffers cannot be rewritten
-	// while the GPU is still reading them.
-	slot->consumer = cmd;
+	for (size_t i = 0; i < count; i++)
+	{
+		if (resolved[i].use_internal_parser)
+			resolved[i].decoder->parser.mark_frame_decoded();
+	}
+	return PYROWAVE_SUCCESS;
+}
 
-	decoder->parser.mark_frame_decoded();
+pyrowave_result pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
+                                                   pyrowave_mtl_command_buffer command_buffer,
+                                                   const pyrowave_gpu_buffers *buffers)
+{
+	if (!decoder || !command_buffer || !buffers)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+	pyrowave_decode_batch_item item = {};
+	item.decoder = decoder;
+	item.buffers = *buffers;
+	return pyrowave_decoder_decode_gpu_batch(command_buffer, &item, 1);
+}
+
+pyrowave_result pyrowave_frame_parser_create(const pyrowave_frame_parser_create_info *info,
+                                             pyrowave_frame_parser *parser)
+{
+	if (!info || !parser)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+	if (info->chroma != PYROWAVE_CHROMA_SUBSAMPLING_420 &&
+	    info->chroma != PYROWAVE_CHROMA_SUBSAMPLING_444)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+	const bool chroma_420 = info->chroma == PYROWAVE_CHROMA_SUBSAMPLING_420;
+	if (chroma_420 && ((info->width & 1) != 0 || (info->height & 1) != 0))
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+	auto created = std::unique_ptr<pyrowave_frame_parser_opaque>(new (std::nothrow) pyrowave_frame_parser_opaque);
+	if (!created)
+		return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+
+	if (!created->layout.init(info->width, info->height,
+	                          chroma_420 ? ChromaSubsampling::Chroma420 : ChromaSubsampling::Chroma444))
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+	created->parser.init_layout_only(&created->layout);
+	if (info->message_callback)
+		created->parser.set_log_callback(info->message_callback, info->message_userdata);
+
+	*parser = created.release();
+	return PYROWAVE_SUCCESS;
+}
+
+void pyrowave_frame_parser_destroy(pyrowave_frame_parser parser)
+{
+	delete parser;
+}
+
+size_t pyrowave_frame_parser_block_count(pyrowave_frame_parser parser)
+{
+	return parser ? size_t(parser->layout.block_count_32x32) : 0;
+}
+
+pyrowave_result pyrowave_frame_parser_parse(pyrowave_frame_parser parser,
+                                            const void *data, size_t size,
+                                            uint32_t *offsets_out, size_t offsets_count)
+{
+	if (!parser || (!data && size != 0) || !offsets_out ||
+	    offsets_count != size_t(parser->layout.block_count_32x32))
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+	if (!parser->parser.parse_frame(data, size, offsets_out, offsets_count))
+		return PYROWAVE_ERROR_CORRUPT_BITSTREAM;
+
 	return PYROWAVE_SUCCESS;
 }

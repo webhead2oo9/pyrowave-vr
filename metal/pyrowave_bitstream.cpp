@@ -372,6 +372,160 @@ bool BitstreamParser::push_packet(const void *data_, size_t size)
 	return true;
 }
 
+bool BitstreamParser::parse_frame(const void *data_, size_t size, uint32_t *offsets_out, size_t offsets_count) const
+{
+	if (!layout || (!data_ && size != 0) || !offsets_out || offsets_count != size_t(layout->block_count_32x32))
+		return false;
+	if ((size & 3u) != 0)
+	{
+		PYROWAVE_LOGE("Access unit size %zu is not 4-byte aligned.\n", size);
+		return false;
+	}
+	if (size / sizeof(uint32_t) >= UINT32_MAX)
+	{
+		PYROWAVE_LOGE("Access unit exceeds offset range.\n");
+		return false;
+	}
+
+	const auto *base = static_cast<const uint8_t *>(data_);
+	const auto *data = base;
+	size_t remaining = size;
+
+	if (offsets_count > 0)
+		memset(offsets_out, 0xFF, offsets_count * sizeof(uint32_t));
+
+	int parsed_blocks = 0;
+	int expected_blocks = layout->block_count_32x32;
+	uint32_t seq_id = UINT32_MAX;
+
+	while (remaining >= sizeof(BitstreamHeader))
+	{
+		BitstreamHeader header;
+		memcpy(&header, data, sizeof(header));
+
+		if (header.extended != 0)
+		{
+			BitstreamSequenceHeader seq;
+			memcpy(&seq, data, sizeof(seq));
+
+			if (seq.chroma_resolution != int(layout->chroma))
+			{
+				PYROWAVE_LOGE("Chroma resolution mismatch!\n");
+				return false;
+			}
+
+			uint8_t diff = (header.sequence - seq_id) & SequenceCountMask;
+			if (seq_id != UINT32_MAX && diff > (SequenceCountMask / 2))
+			{
+				if (parsed_blocks < expected_blocks)
+				{
+					PYROWAVE_LOGE("Incomplete frame (%d/%d blocks).\n", parsed_blocks, expected_blocks);
+					return false;
+				}
+				return true;
+			}
+
+			if (seq_id == UINT32_MAX || diff != 0)
+			{
+				if (seq_id != UINT32_MAX && offsets_count > 0)
+					memset(offsets_out, 0xFF, offsets_count * sizeof(uint32_t));
+				parsed_blocks = 0;
+				expected_blocks = layout->block_count_32x32;
+				seq_id = header.sequence;
+			}
+
+			if (seq.code == BITSTREAM_EXTENDED_CODE_START_OF_FRAME)
+			{
+				if (seq.width_minus_1 + 1 != uint32_t(layout->width) ||
+				    seq.height_minus_1 + 1 != uint32_t(layout->height))
+				{
+					PYROWAVE_LOGE("Dimension mismatch in seq packet, (%u, %u) != (%d, %d)\n",
+					              seq.width_minus_1 + 1, seq.height_minus_1 + 1, layout->width, layout->height);
+					return false;
+				}
+
+				expected_blocks = int(seq.total_blocks);
+			}
+			else
+			{
+				PYROWAVE_LOGE("Unrecognized sequence header mode %u.\n", seq.code);
+				return false;
+			}
+
+			data += sizeof(BitstreamHeader);
+			remaining -= sizeof(BitstreamHeader);
+			continue;
+		}
+
+		size_t packet_size = size_t(header.payload_words) * sizeof(uint32_t);
+		if (packet_size < sizeof(BitstreamHeader) || packet_size > remaining)
+		{
+			PYROWAVE_LOGE("Packet header states %zu bytes, but only %zu bytes left to parse.\n", packet_size, remaining);
+			return false;
+		}
+
+		if (seq_id == UINT32_MAX)
+		{
+			seq_id = header.sequence;
+		}
+		else
+		{
+			uint8_t diff = (header.sequence - seq_id) & SequenceCountMask;
+			if (diff > (SequenceCountMask / 2))
+			{
+				if (parsed_blocks < expected_blocks)
+				{
+					PYROWAVE_LOGE("Incomplete frame (%d/%d blocks).\n", parsed_blocks, expected_blocks);
+					return false;
+				}
+				return true;
+			}
+			if (diff != 0)
+			{
+				if (offsets_count > 0)
+					memset(offsets_out, 0xFF, offsets_count * sizeof(uint32_t));
+				parsed_blocks = 0;
+				expected_blocks = layout->block_count_32x32;
+				seq_id = header.sequence;
+			}
+		}
+
+		if (header.block_index >= uint32_t(layout->block_count_32x32))
+		{
+			PYROWAVE_LOGE("block_index %u is out of bounds (>= %d).\n",
+			              header.block_index, layout->block_count_32x32);
+			return false;
+		}
+
+		if (!validate_coded_block(data, packet_size, header.ballot))
+			return false;
+
+		uint32_t &stored_offset = offsets_out[header.block_index];
+		if (stored_offset == UINT32_MAX)
+		{
+			stored_offset = uint32_t(size_t(data - base) / sizeof(uint32_t));
+			parsed_blocks++;
+		}
+
+		data += packet_size;
+		remaining -= packet_size;
+	}
+
+	if (remaining != 0)
+	{
+		PYROWAVE_LOGE("Did not consume packet completely.\n");
+		return false;
+	}
+
+	if (seq_id == UINT32_MAX || parsed_blocks < expected_blocks)
+	{
+		PYROWAVE_LOGE("Incomplete frame (%d/%d blocks).\n", parsed_blocks, expected_blocks);
+		return false;
+	}
+
+	return true;
+}
+
 #undef PYROWAVE_LOGE
 #define PYROWAVE_LOGE(...) fprintf(stderr, "pyrowave: " __VA_ARGS__)
 
