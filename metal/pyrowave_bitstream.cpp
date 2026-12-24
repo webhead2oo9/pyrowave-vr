@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: MIT
 #include "pyrowave_bitstream.hpp"
 #include <algorithm>
+#include <stdarg.h>
 #include <stdio.h>
 
-// Granite's LOGE is not available here; the CPU bitstream path is deliberately
-// dependency free, so errors go straight to stderr.
+// Granite's LOGE is not available here; BlockLayout::init logs straight to stderr,
+// while BitstreamParser routes rejections through log_error() to the decoder sink when set.
 #define PYROWAVE_LOGE(...) fprintf(stderr, "pyrowave: " __VA_ARGS__)
 
 namespace PyroWave
@@ -98,15 +99,17 @@ bool BlockLayout::init(int width_, int height_, ChromaSubsampling chroma_)
 
 void BitstreamParser::init(const BlockLayout *layout_)
 {
+	// Defer payload_data_cpu reservation until decode_packet() accepts its first block.
 	layout = layout_;
 	dequant_offset_buffer_cpu.resize(layout->block_count_32x32);
-	payload_data_cpu.reserve(1024 * 1024);
 	clear();
 }
 
 void BitstreamParser::clear()
 {
-	std::fill(dequant_offset_buffer_cpu.begin(), dequant_offset_buffer_cpu.end(), UINT32_MAX);
+	// memset(0xFF) sets every uint32_t offset to UINT32_MAX.
+	if (!dequant_offset_buffer_cpu.empty())
+		memset(dequant_offset_buffer_cpu.data(), 0xFF, dequant_offset_buffer_cpu.size() * sizeof(uint32_t));
 	decoded_blocks = 0;
 	last_seq = UINT32_MAX;
 	decoded_frame_for_current_sequence = false;
@@ -114,58 +117,172 @@ void BitstreamParser::clear()
 	payload_data_cpu.clear();
 }
 
-bool BitstreamParser::decode_packet(const BitstreamHeader *header)
+void BitstreamParser::log_error(const char *fmt, ...) const
 {
-	auto &offset = dequant_offset_buffer_cpu[header->block_index];
-	if (offset == UINT32_MAX)
-	{
-		decoded_blocks++;
-		offset = (unsigned int)payload_data_cpu.size();
-	}
+	char buffer[256];
+	va_list args;
+	va_start(args, fmt);
+	vsnprintf(buffer, sizeof(buffer), fmt, args);
+	va_end(args);
+
+	size_t len = strlen(buffer);
+	while (len > 0 && (buffer[len - 1] == '\n' || buffer[len - 1] == '\r'))
+		buffer[--len] = '\0';
+
+	if (log_cb)
+		log_cb(log_userdata, buffer);
 	else
-	{
-		return true;
-	}
+		fprintf(stderr, "pyrowave: %s\n", buffer);
+}
 
-	auto *payload_words = reinterpret_cast<const uint32_t *>(header);
+#undef PYROWAVE_LOGE
+#define PYROWAVE_LOGE(...) log_error(__VA_ARGS__)
 
-	if (sizeof(*header) / sizeof(uint32_t) > header->payload_words)
+bool BitstreamParser::validate_coded_block(const uint8_t *bytes, size_t size, uint16_t ballot) const
+{
+	// Validate every block (including duplicates) against all bytes the Metal dequant shader reads.
+	// Shader lookahead past the end of the payload is covered by upload buffer tail padding.
+	const unsigned int count = __builtin_popcount(ballot);
+	size_t offset = sizeof(BitstreamHeader) + 3 * count;
+	if (offset > size)
 	{
-		PYROWAVE_LOGE("payload_words is not large enough.\n");
+		PYROWAVE_LOGE("Coded block is missing CodeWords or QScale.\n");
 		return false;
 	}
 
-	payload_data_cpu.insert(
-			payload_data_cpu.end(),
-			payload_words,
-			payload_words + header->payload_words);
+	const uint8_t *codes_ptr = bytes + sizeof(BitstreamHeader);
+	const uint8_t *q_ptr = codes_ptr + 2 * count;
+	unsigned int sign_bits = 0;
+
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+	static constexpr uint64_t kPlaneMasks[9] = {
+		0x0000000000000000ULL,
+		0x00000000000000FFULL,
+		0x000000000000FFFFULL,
+		0x0000000000FFFFFFULL,
+		0x00000000FFFFFFFFULL,
+		0x000000FFFFFFFFFFULL,
+		0x0000FFFFFFFFFFFFULL,
+		0x00FFFFFFFFFFFFFFULL,
+		0xFFFFFFFFFFFFFFFFULL,
+	};
+#endif
+
+	for (unsigned int block = 0; block < count; block++)
+	{
+		uint16_t code;
+		memcpy(&code, codes_ptr + 2 * block, sizeof(code));
+		const unsigned int q_bits = q_ptr[block] & 15;
+		const unsigned int total_planes =
+		    8u * q_bits + unsigned(__builtin_popcount(code & 0x5555u)) +
+		    2u * unsigned(__builtin_popcount(code & 0xAAAAu));
+		if (total_planes > size - offset)
+		{
+			PYROWAVE_LOGE("Coded block is missing magnitude bitplanes.\n");
+			return false;
+		}
+		// The shader treats a zero CodeWord as an empty 8x8 block, irrespective of QScale.
+		if (code == 0)
+		{
+			offset += total_planes;
+			continue;
+		}
+		// Every subblock has 0 or 1 plane: each magnitude byte is its subblock's sole plane.
+		if (q_bits == 0 && (code & 0xAAAAu) == 0)
+		{
+			uint64_t word = 0;
+			memcpy(&word, bytes + offset, total_planes);
+			sign_bits += unsigned(__builtin_popcountll(word));
+			offset += total_planes;
+			continue;
+		}
+
+		const uint8_t *p = bytes + offset;
+		uint64_t nonzero8 = 0;
+		unsigned int c = code;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+		if (q_bits <= 5 && total_planes + 8u <= size - offset)
+		{
+			// All 8 subblocks have planes <= 8 and 8-byte lookahead stays strictly within [bytes, bytes + size).
+			for (unsigned int subblock = 0; subblock < 8; subblock++)
+			{
+				const unsigned int planes = q_bits + (c & 3u);
+				c >>= 2;
+				uint64_t w;
+				memcpy(&w, p, sizeof(w));
+				p += planes;
+				uint64_t m = w & kPlaneMasks[planes];
+				m |= m >> 32;
+				m |= m >> 16;
+				m |= m >> 8;
+				nonzero8 |= (m & 0xFFu) << (8u * subblock);
+			}
+		}
+		else
+#endif
+		{
+			for (unsigned int subblock = 0; subblock < 8; subblock++)
+			{
+				const unsigned int planes = q_bits + (c & 3u);
+				c >>= 2;
+				uint8_t nonzero = 0;
+				for (unsigned int plane = 0; plane < planes; plane++)
+					nonzero |= p[plane];
+				p += planes;
+				nonzero8 |= uint64_t(nonzero) << (8u * subblock);
+			}
+		}
+		offset = size_t(p - bytes);
+		sign_bits += unsigned(__builtin_popcountll(nonzero8));
+	}
+	if ((sign_bits + 7) / 8 > size - offset)
+	{
+		PYROWAVE_LOGE("Coded block is missing coefficient signs.\n");
+		return false;
+	}
+	return true;
+}
+
+bool BitstreamParser::decode_packet(const uint8_t *bytes, const BitstreamHeader &header)
+{
+	const size_t size = size_t(header.payload_words) * sizeof(uint32_t);
+	if (!validate_coded_block(bytes, size, header.ballot))
+		return false;
+
+	auto &stored_offset = dequant_offset_buffer_cpu[header.block_index];
+	if (stored_offset != UINT32_MAX)
+		return true;
+	stored_offset = (unsigned int)payload_data_cpu.size();
+	decoded_blocks++;
+	if (payload_data_cpu.capacity() == 0)
+		payload_data_cpu.reserve(1024 * 1024);
+	const size_t old_size = payload_data_cpu.size();
+	payload_data_cpu.resize(old_size + header.payload_words);
+	memcpy(payload_data_cpu.data() + old_size, bytes, size);
 	return true;
 }
 
 bool BitstreamParser::push_packet(const void *data_, size_t size)
 {
+	// Copy headers via memcpy so unaligned input buffers are UB-free.
 	auto *data = static_cast<const uint8_t *>(data_);
 	while (size >= sizeof(BitstreamHeader))
 	{
-		auto *header = reinterpret_cast<const BitstreamHeader *>(data);
+		BitstreamHeader header;
+		memcpy(&header, data, sizeof(header));
 
-		if (header->extended != 0)
+		if (header.extended != 0)
 		{
-			auto *seq = reinterpret_cast<const BitstreamSequenceHeader *>(header);
+			BitstreamSequenceHeader seq;
+			memcpy(&seq, data, sizeof(seq));
 
-			if (sizeof(*header) > size)
-			{
-				PYROWAVE_LOGE("Parsing sequence header, but only %zu bytes left to parse.\n", size);
-				return false;
-			}
-
-			if (seq->chroma_resolution != int(layout->chroma))
+			if (seq.chroma_resolution != int(layout->chroma))
 			{
 				PYROWAVE_LOGE("Chroma resolution mismatch!\n");
 				return false;
 			}
 
-			uint8_t diff = (header->sequence - last_seq) & SequenceCountMask;
+			uint8_t diff = (header.sequence - last_seq) & SequenceCountMask;
 			if (last_seq != UINT32_MAX && diff > (SequenceCountMask / 2))
 			{
 				return true;
@@ -174,36 +291,37 @@ bool BitstreamParser::push_packet(const void *data_, size_t size)
 			if (last_seq == UINT32_MAX || diff != 0)
 			{
 				clear();
-				last_seq = header->sequence;
+				last_seq = header.sequence;
 			}
 
-			if (seq->code == BITSTREAM_EXTENDED_CODE_START_OF_FRAME)
+			if (seq.code == BITSTREAM_EXTENDED_CODE_START_OF_FRAME)
 			{
-				if (seq->width_minus_1 + 1 != uint32_t(layout->width) ||
-				    seq->height_minus_1 + 1 != uint32_t(layout->height))
+				if (seq.width_minus_1 + 1 != uint32_t(layout->width) ||
+				    seq.height_minus_1 + 1 != uint32_t(layout->height))
 				{
 					PYROWAVE_LOGE("Dimension mismatch in seq packet, (%u, %u) != (%d, %d)\n",
-					              seq->width_minus_1 + 1, seq->height_minus_1 + 1, layout->width, layout->height);
+					              seq.width_minus_1 + 1, seq.height_minus_1 + 1, layout->width, layout->height);
 					return false;
 				}
 
-				total_blocks_in_sequence = int(seq->total_blocks);
+				total_blocks_in_sequence = int(seq.total_blocks);
 			}
 			else
 			{
-				PYROWAVE_LOGE("Unrecognized sequence header mode %u.\n", seq->code);
+				PYROWAVE_LOGE("Unrecognized sequence header mode %u.\n", seq.code);
 				return false;
 			}
 
-			data += sizeof(*header);
-			size -= sizeof(*header);
+			data += sizeof(BitstreamHeader);
+			size -= sizeof(BitstreamHeader);
 
 			continue;
 		}
 
-		size_t packet_size = header->payload_words * sizeof(uint32_t);
+		size_t packet_size = header.payload_words * sizeof(uint32_t);
 
-		if (packet_size > size)
+		// Reject undersized headers before a duplicate can leave the input cursor unchanged.
+		if (packet_size < sizeof(BitstreamHeader) || packet_size > size)
 		{
 			PYROWAVE_LOGE("Packet header states %zu bytes, but only %zu bytes left to parse.\n", packet_size, size);
 			return false;
@@ -217,7 +335,7 @@ bool BitstreamParser::push_packet(const void *data_, size_t size)
 		}
 		else
 		{
-			uint8_t diff = (header->sequence - last_seq) & SequenceCountMask;
+			uint8_t diff = (header.sequence - last_seq) & SequenceCountMask;
 			if (diff > (SequenceCountMask / 2))
 			{
 				return true;
@@ -228,17 +346,17 @@ bool BitstreamParser::push_packet(const void *data_, size_t size)
 		if (restart)
 		{
 			clear();
-			last_seq = header->sequence;
+			last_seq = header.sequence;
 		}
 
-		if (header->block_index >= uint32_t(layout->block_count_32x32))
+		if (header.block_index >= uint32_t(layout->block_count_32x32))
 		{
 			PYROWAVE_LOGE("block_index %u is out of bounds (>= %d).\n",
-			              header->block_index, layout->block_count_32x32);
+			              header.block_index, layout->block_count_32x32);
 			return false;
 		}
 
-		if (!decode_packet(header))
+		if (!decode_packet(data, header))
 			return false;
 
 		data += packet_size;
@@ -253,6 +371,9 @@ bool BitstreamParser::push_packet(const void *data_, size_t size)
 
 	return true;
 }
+
+#undef PYROWAVE_LOGE
+#define PYROWAVE_LOGE(...) fprintf(stderr, "pyrowave: " __VA_ARGS__)
 
 bool BitstreamParser::has_pristine_bands(int bands, const uint32_t *active_block_mask, size_t word_count) const
 {

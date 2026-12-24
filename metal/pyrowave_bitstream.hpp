@@ -157,8 +157,17 @@ private:
 class BitstreamParser
 {
 public:
+	using LogCallback = void (*)(void *userdata, const char *msg);
+
 	// `layout` must outlive the parser.
 	void init(const BlockLayout *layout);
+
+	// Routes parser diagnostics to the owning decoder's message sink instead of stderr.
+	void set_log_callback(LogCallback cb, void *userdata)
+	{
+		log_cb = cb;
+		log_userdata = userdata;
+	}
 
 	void clear();
 
@@ -192,6 +201,8 @@ public:
 
 private:
 	const BlockLayout *layout = nullptr;
+	LogCallback log_cb = nullptr;
+	void *log_userdata = nullptr;
 
 	std::vector<uint32_t> dequant_offset_buffer_cpu;
 	std::vector<uint32_t> payload_data_cpu;
@@ -200,7 +211,13 @@ private:
 	uint32_t last_seq = UINT32_MAX;
 	bool decoded_frame_for_current_sequence = false;
 
-	bool decode_packet(const BitstreamHeader *header);
+#if defined(__GNUC__) || defined(__clang__)
+	void log_error(const char *fmt, ...) const __attribute__((format(printf, 2, 3)));
+#else
+	void log_error(const char *fmt, ...) const;
+#endif
+	bool validate_coded_block(const uint8_t *bytes, size_t size, uint16_t ballot) const;
+	bool decode_packet(const uint8_t *bytes, const BitstreamHeader &header);
 	bool has_pristine_bands(int bands, const uint32_t *active_block_mask, size_t word_count) const;
 };
 

@@ -275,6 +275,9 @@ pyrowave_result pyrowave_decoder_create(const pyrowave_decoder_create_info *info
 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
 
 	created->parser.init(&created->layout);
+	created->parser.set_log_callback(
+	    [](void *userdata, const char *msg) { static_cast<pyrowave_device>(userdata)->log("%s", msg); },
+	    created->device);
 
 	if (!created->wavelet.init(created->device, created->layout))
 		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
