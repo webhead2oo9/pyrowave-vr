@@ -36,6 +36,7 @@ public:
 
 	bool init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma);
 	bool encode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers);
+	size_t get_ll_max_bytes() const;
 	void set_csf_params(float cpd_nyquist, float chroma_cpd_scale);
 
 	// Debug hackery

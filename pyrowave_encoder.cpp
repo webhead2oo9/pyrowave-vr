@@ -77,10 +77,15 @@ struct Encoder::Impl final : public WaveletBuffers
 	bool encode(CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers);
 	bool encode_pre_transformed(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
 	bool encode_quant_and_coding(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
+	size_t get_ll_max_bytes() const;
+
+	void analyze_band_dispatch(CommandBuffer &cmd, int level, int component, int band);
+	void analyze_ll_dispatches(CommandBuffer &cmd);
+	void analyze_bands_dispatches(CommandBuffer &cmd, bool lock_ll);
 
 	bool dwt(CommandBuffer &cmd, const ViewBuffers &views);
 	bool quant(CommandBuffer &cmd, float quant_scale);
-	bool analyze_rdo(CommandBuffer &cmd);
+	bool analyze_rdo(CommandBuffer &cmd, bool lock_ll);
 	bool resolve_rdo(CommandBuffer &cmd, size_t target_payload_size);
 	bool block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
 
@@ -133,6 +138,11 @@ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, in
 		if (chroma == ChromaSubsampling::Chroma420)
 			csf *= 0.6f;
 	}
+
+	// Protect the coarse LL base band (1/1024th of each plane) when the budget falls below ll_max_bytes
+	// and LL enters normal RDO, so bitplane drops are discouraged from shifting black or base levels.
+	if (level == DecompositionLevels - 1 && band == 0)
+		csf *= 8.0f;
 
 	// Due to filtering, distortion in lower bands will result in more noise power.
 	// By scaling the distortion by this factor, we ensure uniform results.
@@ -339,7 +349,74 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
 	return true;
 }
 
-bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
+size_t Encoder::Impl::get_ll_max_bytes() const
+{
+	// Worst-case bound for locking the coarse LL base band to q=0: <= 123 B per 8x8 block (64*(13+2)+24 bits,
+	// rounded to 128 B), <= 11 B per 32x32 block header + word alignment (rounded to 16 B), plus 64 B covering
+	// BitstreamSequenceHeader (8 B).
+	const auto ll_width = wavelet_img_high_res->get_width(DecompositionLevels - 1);
+	const auto ll_height = wavelet_img_high_res->get_height(DecompositionLevels - 1);
+	const size_t ll_blocks_8x8 = size_t((ll_width + 7) / 8) * size_t((ll_height + 7) / 8);
+	const size_t ll_blocks_32x32 = size_t((ll_width + 31) / 32) * size_t((ll_height + 31) / 32);
+	return size_t(NumComponents) * (ll_blocks_8x8 * 128 + ll_blocks_32x32 * 16) + 64;
+}
+
+void Encoder::Impl::analyze_band_dispatch(CommandBuffer &cmd, int level, int component, int band)
+{
+	AnalyzeRateControlPushData push = {};
+	auto level_width = wavelet_img_high_res->get_width(level);
+	auto level_height = wavelet_img_high_res->get_height(level);
+
+	push.resolution.x = level_width;
+	push.resolution.y = level_height;
+	push.resolution_8x8_blocks.x = (level_width + 7) / 8;
+	push.resolution_8x8_blocks.y = (level_height + 7) / 8;
+	push.block_offset_8x8 = block_meta[component][level][band].block_offset_8x8;
+	push.block_stride_8x8 = block_meta[component][level][band].block_stride_8x8;
+	push.block_offset_32x32 = block_meta[component][level][band].block_offset_32x32;
+	push.block_stride_32x32 = block_meta[component][level][band].block_stride_32x32;
+	push.total_wg_count = block_count_32x32;
+	push.num_blocks_aligned = compute_block_count_per_subdivision(block_count_32x32) * BlockSpaceSubdivision;
+	push.block_index_shamt = Util::floor_log2(compute_block_count_per_subdivision(block_count_32x32));
+
+	cmd.push_constants(&push, 0, sizeof(push));
+	cmd.set_storage_buffer(0, 0, *bucket_buffer);
+	cmd.set_storage_buffer(0, 1, *block_stat_buffer);
+	cmd.dispatch((level_width + 31) / 32, (level_height + 31) / 32, 1);
+}
+
+void Encoder::Impl::analyze_ll_dispatches(CommandBuffer &cmd)
+{
+	cmd.begin_region("LL base cost");
+	for (int component = 0; component < NumComponents; component++)
+		analyze_band_dispatch(cmd, DecompositionLevels - 1, component, 0);
+	cmd.end_region();
+}
+
+void Encoder::Impl::analyze_bands_dispatches(CommandBuffer &cmd, bool lock_ll)
+{
+	for (int level = 0; level < DecompositionLevels; level++)
+	{
+		for (int component = 0; component < NumComponents; component++)
+		{
+			// Ignore top-level CbCr when doing 420 subsampling.
+			if (level == 0 && component != 0 && chroma == ChromaSubsampling::Chroma420)
+				continue;
+
+			char label[128];
+			snprintf(label, sizeof(label), "level %d, component %d", level, component);
+			cmd.begin_region(label);
+
+			const int first_band = (level == DecompositionLevels - 1 && !lock_ll) ? 0 : 1;
+			for (int band = first_band; band < 4; band++)
+				analyze_band_dispatch(cmd, level, component, band);
+
+			cmd.end_region();
+		}
+	}
+}
+
+bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd, bool lock_ll)
 {
 	auto start_analyze = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	cmd.begin_region("DWT analyze");
@@ -355,54 +432,29 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
 		return false;
 	}
 
-	// Quantize
-	for (int level = 0; level < DecompositionLevels; level++)
+	// Account for the coarse LL base band's exact unquantized bytes in consumed_payload, then clear its RDO
+	// operations (starting at RDOBucketOffset) so rate control never drops LL bitplanes on Y, Cb or Cr when
+	// the frame budget can accommodate LL. Prevents luma/chroma DC floor shifts between fovea and periphery.
+	if (lock_ll)
 	{
-		for (int component = 0; component < NumComponents; component++)
-		{
-			// Ignore top-level CbCr when doing 420 subsampling.
-			if (level == 0 && component != 0 && chroma == ChromaSubsampling::Chroma420)
-				continue;
+		analyze_ll_dispatches(cmd);
 
-			AnalyzeRateControlPushData push = {};
-
-			char label[128];
-			snprintf(label, sizeof(label), "level %d, component %d", level, component);
-			cmd.begin_region(label);
-
-			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
-			{
-				auto level_width = wavelet_img_high_res->get_width(level);
-				auto level_height  = wavelet_img_high_res->get_height(level);
-
-				push.resolution.x = level_width;
-				push.resolution.y = level_height;
-				push.resolution_8x8_blocks.x = (level_width + 7) / 8;
-				push.resolution_8x8_blocks.y = (level_height + 7) / 8;
-				push.block_offset_8x8 = block_meta[component][level][band].block_offset_8x8;
-				push.block_stride_8x8 = block_meta[component][level][band].block_stride_8x8;
-				push.block_offset_32x32 = block_meta[component][level][band].block_offset_32x32;
-				push.block_stride_32x32 = block_meta[component][level][band].block_stride_32x32;
-				push.total_wg_count = block_count_32x32;
-				push.num_blocks_aligned = compute_block_count_per_subdivision(block_count_32x32) * BlockSpaceSubdivision;
-				push.block_index_shamt = Util::floor_log2(compute_block_count_per_subdivision(block_count_32x32));
-
-				cmd.push_constants(&push, 0, sizeof(push));
-
-				cmd.set_storage_buffer(0, 0, *bucket_buffer);
-				cmd.set_storage_buffer(0, 1, *block_stat_buffer);
-
-				cmd.dispatch((level_width + 31) / 32, (level_height + 31) / 32, 1);
-			}
-
-			cmd.end_region();
-		}
+		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		            VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+		cmd.fill_buffer(*bucket_buffer, 0, RDOBucketOffset,
+		                bucket_buffer->get_create_info().size - RDOBucketOffset);
+		cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 	}
+
+	analyze_bands_dispatches(cmd, lock_ll);
 
 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
 
 	cmd.set_program(shaders.analyze_rate_control_finalize);
+	cmd.set_storage_buffer(0, 0, *bucket_buffer);
 	cmd.dispatch(1, 1, 1);
 
 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -1163,7 +1215,7 @@ bool Encoder::Impl::encode_quant_and_coding(
 	if (!quant(cmd, quant_scale))
 		return false;
 
-	if (!analyze_rdo(cmd))
+	if (!analyze_rdo(cmd, buffers.target_size >= get_ll_max_bytes()))
 		return false;
 
 	if (!resolve_rdo(cmd, buffers.target_size))
@@ -1264,6 +1316,11 @@ bool Encoder::init(Device *device, int width_, int height_, ChromaSubsampling ch
 bool Encoder::encode(CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers)
 {
 	return impl->encode(cmd, views, buffers);
+}
+
+size_t Encoder::get_ll_max_bytes() const
+{
+	return impl->get_ll_max_bytes();
 }
 
 void Encoder::set_csf_params(float cpd_nyquist, float chroma_cpd_scale)
