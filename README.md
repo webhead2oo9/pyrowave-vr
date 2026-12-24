@@ -1,4 +1,17 @@
-# PyroWave
+# PyroWave (`pyrowave-vr`)
+
+> **VR Fork of [`Themaister/pyrowave`](https://github.com/Themaister/pyrowave) (MIT)**
+>
+> `pyrowave-vr` adds VR-focused encoder and Apple Silicon Metal decoder enhancements while remaining 100% bitstream-compatible with upstream PyroWave:
+> - Configurable angular-density CSF & chroma roll-off (`pyrowave_encoder_set_csf_params`)
+> - Coarse LL base-band `q = 0` RDO lock to eliminate OLED dark-floor / foveation seam shifts
+> - Multi-stream shared-device hardening, barrier fix, bounded waits, and optional Granite `VK_ERROR_DEVICE_LOST` unwind (`patches/granite_submit_result.patch`)
+> - Stage-interleaved 1–4 stream batching with GPU Joint RDO (`pyrowave_encoder_encode_gpu_batch`, `shaders/joint_rdo.comp`)
+> - Branchless SWAR Metal coded-block validation, zero-copy parallel pre-parsing (`pyrowave_frame_parser_*`), and single-encoder batched Metal GPU decode (`pyrowave_decoder_decode_gpu_batch`)
+>
+> See **[VR_ENHANCEMENTS.md](VR_ENHANCEMENTS.md)** for API details, VR tuning parameters, benchmarks, and build/test commands.
+
+---
 
 PyroWave is an intra-only video codec (practically speaking a still-image codec)
 that is optimized for extremely fast GPU encode (< ~0.1 ms encode and decode at 1080p, < ~0.2 ms at 4K).

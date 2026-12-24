@@ -43,3 +43,12 @@ install(TARGETS pyrowave-metal
 		ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 		PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/pyrowave)
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/pyrowave_metal.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/pyrowave)
+
+option(PYROWAVE_METAL_BUILD_TESTS "Build standalone Metal VR parser and batched decode tests." ${PROJECT_IS_TOP_LEVEL})
+if (PYROWAVE_METAL_BUILD_TESTS)
+	add_executable(pyrowave-metal-vr-test tests/metal_vr_test.mm)
+	target_include_directories(pyrowave-metal-vr-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+	target_compile_options(pyrowave-metal-vr-test PRIVATE ${PYROWAVE_CXX_FLAGS} -fobjc-arc)
+	target_link_options(pyrowave-metal-vr-test PRIVATE "-fobjc-link-runtime")
+	target_link_libraries(pyrowave-metal-vr-test PRIVATE pyrowave-metal ${METAL_LIBRARY})
+endif()

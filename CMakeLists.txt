@@ -147,6 +147,10 @@ if (${PROJECT_IS_TOP_LEVEL})
     target_link_libraries(pyrowave-device-validation PRIVATE pyrowave-shared granite-util granite-volk-headers)
     target_compile_options(pyrowave-device-validation PRIVATE ${PYROWAVE_CXX_FLAGS})
 
+    add_executable(pyrowave-joint-rdo-test tests/joint_rdo_test.cpp pyrowave_joint_rdo.cpp pyrowave_joint_rdo.hpp)
+    target_include_directories(pyrowave-joint-rdo-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_options(pyrowave-joint-rdo-test PRIVATE ${PYROWAVE_CXX_FLAGS})
+
     set(PYROWAVE_API_VERSION_MAJOR 1)
     set(PYROWAVE_API_VERSION_MINOR 0)
     set(PYROWAVE_API_VERSION_PATCH 0)
