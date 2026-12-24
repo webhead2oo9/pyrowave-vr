@@ -49,6 +49,7 @@ public:
 	Vulkan::Buffer *get_bucket_buffer() const;
 	size_t get_ll_max_bytes() const;
 	void set_csf_params(float cpd_nyquist, float chroma_cpd_scale);
+	void set_skip_boxes(const int32_t (*boxes)[4], size_t count);
 
 	// Debug hackery
 	const Vulkan::ImageView &get_wavelet_band(int component, int level);

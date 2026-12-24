@@ -213,6 +213,43 @@ void test_solver_stream_counts_and_bias_clamp()
 	       extreme_result[0] + extreme_result[1] + extreme_result[2] + extreme_result[3] == 15000,
 	       "out-of-range biases clamp to [0, JointRdoMaxBucketBias] without signed overflow");
 }
+
+void test_skip_box_cdf97_apron()
+{
+	// Typical 30 px/deg periphery occluded interior box [224, 724) x [302, 580).
+	const uint32_t px_min_x = 224, px_min_y = 302, px_max_x = 724, px_max_y = 580;
+	for (int level = -1; level < 5; ++level)
+	{
+		const SkipBlockBox8x8 box = compute_skip_box_8x8(px_min_x, px_min_y, px_max_x, px_max_y, level);
+		if (level < 0 || level >= SkipBoxMaxLevels)
+		{
+			EXPECT(box.empty(), "levels outside 0..<SkipBoxMaxLevels (including level 3 and LL) are never skipped");
+			continue;
+		}
+		EXPECT(!box.empty(), "30 px/deg occluded interior box yields non-empty skip blocks on levels 0..2");
+		const int64_t span = int64_t(16) << level;
+		const int64_t apron_lo = (int64_t(3) << (level + 1)) - 3;
+		const int64_t apron_hi = (int64_t(3) << (level + 1)) - 2;
+
+		// Every skipped 8x8 block's full CDF 9/7 inverse-synthesis footprint stays strictly inside [min, max - 1].
+		EXPECT(box.min_x * span - apron_lo >= int64_t(px_min_x) &&
+		       box.max_x * span - 1 + apron_hi <= int64_t(px_max_x) - 1 &&
+		       box.min_y * span - apron_lo >= int64_t(px_min_y) &&
+		       box.max_y * span - 1 + apron_hi <= int64_t(px_max_y) - 1,
+		       "skipped 8x8 block CDF 9/7 synthesis footprint stays strictly inside occluded pixel rect");
+
+		// Neighboring non-skipped blocks just outside the range reach outside [min, max - 1].
+		EXPECT((box.min_x - 1) * span - apron_lo < int64_t(px_min_x) &&
+		       (box.max_x + 1) * span - 1 + apron_hi > int64_t(px_max_x) - 1 &&
+		       (box.min_y - 1) * span - apron_lo < int64_t(px_min_y) &&
+		       (box.max_y + 1) * span - 1 + apron_hi > int64_t(px_max_y) - 1,
+		       "skip-box block bounds are tight around the CDF 9/7 apron");
+	}
+
+	EXPECT(compute_skip_box_8x8(100, 100, 100, 200, 0).empty(), "empty pixel rect yields empty skip box");
+	EXPECT(compute_skip_box_8x8(10, 10, 20, 20, 0).empty(), "sub-block pixel rect yields empty skip box");
+	EXPECT(compute_skip_box_8x8(0, 0, 2, 2, 0).empty(), "apron-larger-than-rect yields empty skip box");
+}
 }
 
 int main()
@@ -223,6 +260,7 @@ int main()
 	test_solver_asymmetric_borrowing_and_bias();
 	test_solver_per_stream_cap_water_filling();
 	test_solver_stream_counts_and_bias_clamp();
+	test_skip_box_cdf97_apron();
 
 	if (g_failures != 0)
 	{

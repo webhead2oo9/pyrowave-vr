@@ -8,6 +8,7 @@
 #include "pyrowave.h"
 #include "pyrowave_decoder.hpp"
 #include "pyrowave_encoder.hpp"
+#include "pyrowave_joint_rdo.hpp"
 #include "logging.hpp"
 #include "slangmosh_scaler.hpp"
 #include "joint_rdo_spv.hpp"
@@ -2037,6 +2038,38 @@ void pyrowave_encoder_set_csf_params(pyrowave_encoder encoder, float cpd_nyquist
 {
 	if (encoder)
 		encoder->encoder.set_csf_params(cpd_nyquist, chroma_cpd_scale);
+}
+
+void pyrowave_compute_skip_box_8x8(uint32_t pixel_min_x, uint32_t pixel_min_y,
+                                   uint32_t pixel_max_x, uint32_t pixel_max_y,
+                                   int level, pyrowave_skip_box_8x8 *out_box)
+{
+	if (!out_box)
+		return;
+	const SkipBlockBox8x8 box = compute_skip_box_8x8(pixel_min_x, pixel_min_y, pixel_max_x, pixel_max_y, level);
+	out_box->min_x = box.min_x;
+	out_box->min_y = box.min_y;
+	out_box->max_x = box.max_x;
+	out_box->max_y = box.max_y;
+}
+
+void pyrowave_encoder_set_skip_boxes(pyrowave_encoder encoder,
+                                     const pyrowave_skip_box_8x8 *boxes,
+                                     size_t count)
+{
+	if (!encoder)
+		return;
+	constexpr size_t MaxLevels = 8;
+	int32_t raw[MaxLevels][4] = {};
+	const size_t n = (boxes && count > 0) ? std::min<size_t>(count, MaxLevels) : 0;
+	for (size_t i = 0; i < n; i++)
+	{
+		raw[i][0] = boxes[i].min_x;
+		raw[i][1] = boxes[i].min_y;
+		raw[i][2] = boxes[i].max_x;
+		raw[i][3] = boxes[i].max_y;
+	}
+	encoder->encoder.set_skip_boxes(raw, n);
 }
 
 void pyrowave_encoder_destroy(pyrowave_encoder encoder)

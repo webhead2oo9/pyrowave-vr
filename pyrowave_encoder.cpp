@@ -6,6 +6,7 @@
 #include "image.hpp"
 #include "math.hpp"
 #include "pyrowave_common.hpp"
+#include "shaders/wavelet_quant_skip_spv.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -37,6 +38,23 @@ struct QuantizerPushData
 	int32_t block_stride;
 	float rdo_distortion_scale;
 };
+
+// Mirrors layout(push_constant) uniform Registers in shaders/wavelet_quant_skip.comp.
+struct QuantizerSkipPushData
+{
+	ivec2 resolution;
+	ivec2 resolution_8x8_blocks;
+	vec2 inv_resolution;
+	float input_layer;
+	float quant_resolution;
+	int32_t block_offset;
+	int32_t block_stride;
+	float rdo_distortion_scale;
+	int32_t pad;
+	int32_t skip_box_8x8[4];
+};
+static_assert(sizeof(QuantizerPushData) == 44, "QuantizerPushData layout mismatch");
+static_assert(sizeof(QuantizerSkipPushData) == 64, "QuantizerSkipPushData layout mismatch");
 
 struct BlockPackingPushData
 {
@@ -85,7 +103,8 @@ struct Encoder::Impl final : public WaveletBuffers
 
 	void prepare_encode(CommandBuffer &cmd);
 	void dwt_level_dispatches(CommandBuffer &cmd, const ViewBuffers &views, int output_level);
-	void quant_dispatches(CommandBuffer &cmd, float quant_scale);
+	Program *get_quant_skip_program();
+	void quant_dispatches(CommandBuffer &cmd, float quant_scale, bool use_skip_push);
 	void analyze_band_dispatch(CommandBuffer &cmd, int level, int component, int band);
 	void analyze_ll_dispatches(CommandBuffer &cmd);
 	void analyze_bands_dispatches(CommandBuffer &cmd, bool lock_ll);
@@ -122,6 +141,9 @@ struct Encoder::Impl final : public WaveletBuffers
 	uint32_t sequence_count = 0;
 	float csf_cpd_nyquist = 0.34f * 96.0f;
 	float csf_chroma_cpd_scale = 1.0f;
+	Program *quant_skip_program = nullptr;
+	int32_t skip_box_8x8[DecompositionLevels][4] = {};
+	bool has_skip_boxes = false;
 };
 
 float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, int band) const
@@ -485,7 +507,24 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd, bool lock_ll)
 	return true;
 }
 
-void Encoder::Impl::quant_dispatches(CommandBuffer &cmd, float quant_scale)
+Program *Encoder::Impl::get_quant_skip_program()
+{
+	if (!quant_skip_program)
+	{
+		ResourceLayout layout = {};
+		layout.sets[0].sampled_image_mask = 0x01u;
+		layout.sets[0].fp_mask = 0x01u;
+		layout.sets[0].storage_buffer_mask = 0x0Eu;
+		for (int i = 0; i < 4; i++)
+			layout.sets[0].meta[i].array_size = 1;
+		layout.push_constant_size = sizeof(QuantizerSkipPushData);
+		quant_skip_program = device->request_program(
+				WaveletQuantSkipSpirv, sizeof(WaveletQuantSkipSpirv), &layout);
+	}
+	return quant_skip_program;
+}
+
+void Encoder::Impl::quant_dispatches(CommandBuffer &cmd, float quant_scale, bool use_skip_push)
 {
 	for (int level = 0; level < DecompositionLevels; level++)
 	{
@@ -495,7 +534,7 @@ void Encoder::Impl::quant_dispatches(CommandBuffer &cmd, float quant_scale)
 			if (level == 0 && component != 0 && chroma == ChromaSubsampling::Chroma420)
 				continue;
 
-			QuantizerPushData push = {};
+			QuantizerSkipPushData push = {};
 
 			char label[128];
 			snprintf(label, sizeof(label), "DWT quant, level %d, component %d", level, component);
@@ -521,7 +560,25 @@ void Encoder::Impl::quant_dispatches(CommandBuffer &cmd, float quant_scale)
 				push.block_offset = block_meta[component][level][band].block_offset_8x8;
 				push.block_stride = block_meta[component][level][band].block_stride_8x8;
 
-				cmd.push_constants(&push, 0, sizeof(push));
+				if (use_skip_push)
+				{
+					// Never skip the coarsest LL base band.
+					if (has_skip_boxes && level < DecompositionLevels - 1 && band != 0)
+					{
+						for (int k = 0; k < 4; k++)
+							push.skip_box_8x8[k] = skip_box_8x8[level][k];
+					}
+					else
+					{
+						for (int k = 0; k < 4; k++)
+							push.skip_box_8x8[k] = 0;
+					}
+					cmd.push_constants(&push, 0, sizeof(QuantizerSkipPushData));
+				}
+				else
+				{
+					cmd.push_constants(&push, 0, sizeof(QuantizerPushData));
+				}
 
 				cmd.set_texture(0, 0, *component_layer_views[component][level], *border_sampler);
 				cmd.set_storage_buffer(0, 1, *meta_buffer);
@@ -540,7 +597,9 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
 {
 	auto start_quant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	cmd.begin_region("DWT quantize");
-	cmd.set_program(shaders.wavelet_quant);
+	Program *skip_prog = has_skip_boxes ? get_quant_skip_program() : nullptr;
+	const bool use_skip_push = skip_prog != nullptr;
+	cmd.set_program(use_skip_push ? skip_prog : shaders.wavelet_quant);
 
 	cmd.set_specialization_constant_mask(0);
 	if (device->supports_subgroup_size_log2(true, 3, 7))
@@ -553,7 +612,7 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
 		return false;
 	}
 
-	quant_dispatches(cmd, quant_scale);
+	quant_dispatches(cmd, quant_scale, use_skip_push);
 
 	cmd.end_region();
 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -1391,11 +1450,17 @@ bool Encoder::Impl::encode_batch(CommandBuffer &cmd,
 	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
 	// Stage 2: quantize all streams together.
-	cmd.set_program(encoders[0]->impl->shaders.wavelet_quant);
+	bool any_skip = false;
+	for (size_t i = 0; i < stream_count; i++)
+		if (encoders[i]->impl->has_skip_boxes)
+			any_skip = true;
+	Program *skip_prog = any_skip ? encoders[0]->impl->get_quant_skip_program() : nullptr;
+	const bool use_skip_push = skip_prog != nullptr;
+	cmd.set_program(use_skip_push ? skip_prog : encoders[0]->impl->shaders.wavelet_quant);
 	cmd.set_specialization_constant_mask(0);
 	cmd.set_subgroup_size_log2(true, 3, 7);
 	for (size_t i = 0; i < stream_count; i++)
-		encoders[i]->impl->quant_dispatches(cmd, -1.0f);
+		encoders[i]->impl->quant_dispatches(cmd, -1.0f, use_skip_push);
 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
 
@@ -1573,6 +1638,34 @@ void Encoder::set_csf_params(float cpd_nyquist, float chroma_cpd_scale)
 		impl->csf_cpd_nyquist = std::max(1.0f, std::min(128.0f, cpd_nyquist));
 	if (std::isfinite(chroma_cpd_scale) && chroma_cpd_scale > 0.0f)
 		impl->csf_chroma_cpd_scale = std::max(0.25f, std::min(8.0f, chroma_cpd_scale));
+}
+
+void Encoder::set_skip_boxes(const int32_t (*boxes)[4], size_t count)
+{
+	impl->has_skip_boxes = false;
+	for (int level = 0; level < DecompositionLevels; level++)
+		for (int k = 0; k < 4; k++)
+			impl->skip_box_8x8[level][k] = 0;
+
+	if (!boxes || count == 0)
+		return;
+
+	const size_t limit = std::min<size_t>(count, size_t(DecompositionLevels - 1));
+	for (size_t level = 0; level < limit; level++)
+	{
+		const int32_t min_x = boxes[level][0];
+		const int32_t min_y = boxes[level][1];
+		const int32_t max_x = boxes[level][2];
+		const int32_t max_y = boxes[level][3];
+		if (min_x < max_x && min_y < max_y)
+		{
+			impl->skip_box_8x8[level][0] = min_x;
+			impl->skip_box_8x8[level][1] = min_y;
+			impl->skip_box_8x8[level][2] = max_x;
+			impl->skip_box_8x8[level][3] = max_y;
+			impl->has_skip_boxes = true;
+		}
+	}
 }
 
 const Vulkan::ImageView &Encoder::get_wavelet_band(int component, int level)

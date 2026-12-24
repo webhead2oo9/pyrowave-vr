@@ -203,4 +203,33 @@ std::array<uint32_t, JointRdoMaxStreams> solve_joint_rdo(
 
 	return required;
 }
+
+SkipBlockBox8x8 compute_skip_box_8x8(uint32_t pixel_min_x, uint32_t pixel_min_y,
+                                     uint32_t pixel_max_x, uint32_t pixel_max_y,
+                                     int level)
+{
+	if (level < 0 || level >= SkipBoxMaxLevels || pixel_min_x >= pixel_max_x || pixel_min_y >= pixel_max_y)
+		return {};
+
+	// One 8x8 band block at decomposition `level` spans (16 << level) output pixels per axis.
+	// CDF 9/7 inverse synthesis adds a support apron of apron_lo on the low edge and apron_hi on the high edge
+	// when propagating from `level` back to level 0 (conservative for both 4:4:4 and 4:2:0 chroma).
+	const int64_t span = int64_t(16) << level;
+	const int64_t apron_lo = (int64_t(3) << (level + 1)) - 3;
+	const int64_t apron_hi = (int64_t(3) << (level + 1)) - 2;
+
+	const int64_t hi_x = int64_t(pixel_max_x) - apron_hi;
+	const int64_t hi_y = int64_t(pixel_max_y) - apron_hi;
+	if (hi_x <= 0 || hi_y <= 0)
+		return {};
+
+	const int64_t min_bx = (int64_t(pixel_min_x) + apron_lo + span - 1) / span;
+	const int64_t max_bx = hi_x / span;
+	const int64_t min_by = (int64_t(pixel_min_y) + apron_lo + span - 1) / span;
+	const int64_t max_by = hi_y / span;
+	if (min_bx >= max_bx || min_by >= max_by)
+		return {};
+
+	return { int32_t(min_bx), int32_t(min_by), int32_t(max_bx), int32_t(max_by) };
+}
 }

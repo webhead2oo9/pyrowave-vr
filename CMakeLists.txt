@@ -21,7 +21,7 @@ elseif (MSVC)
 endif()
 
 add_library(pyrowave STATIC
-        pyrowave_config.hpp shaders/slangmosh.hpp shaders/joint_rdo_spv.hpp
+        pyrowave_config.hpp shaders/slangmosh.hpp shaders/joint_rdo_spv.hpp shaders/wavelet_quant_skip_spv.hpp
         pyrowave_encoder.hpp pyrowave_encoder.cpp
         pyrowave_decoder.hpp pyrowave_decoder.cpp
         pyrowave_joint_rdo.hpp pyrowave_joint_rdo.cpp
