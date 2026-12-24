@@ -1,0 +1,567 @@
+diff --git a/vulkan/device.cpp b/vulkan/device.cpp
+index ee4298c..3675f46 100644
+--- a/vulkan/device.cpp
++++ b/vulkan/device.cpp
+@@ -1256,11 +1256,16 @@ void Device::request_staging_block_nolock(BufferBlock &block, VkDeviceSize size)
+ }
+ 
+ void Device::submit(CommandBufferHandle &cmd, Fence *fence, unsigned semaphore_count, Semaphore *semaphores)
++{
++	(void)submit_checked(cmd, fence, semaphore_count, semaphores);
++}
++
++VkResult Device::submit_checked(CommandBufferHandle &cmd, Fence *fence, unsigned semaphore_count, Semaphore *semaphores)
+ {
+ 	cmd->end_debug_channel();
+ 
+ 	LOCK();
+-	submit_nolock(std::move(cmd), fence, semaphore_count, semaphores);
++	return submit_nolock(std::move(cmd), fence, semaphore_count, semaphores);
+ }
+ 
+ void Device::submit_and_sync_to_queues(CommandBufferHandle &cmd, uint32_t sync_to_queues)
+@@ -1333,7 +1338,10 @@ void Device::submit_discard_nolock(CommandBufferHandle &cmd)
+ 	cmd.reset();
+ 
+ 	if (!borrowed)
++	{
++		frame().has_failed_submission = true;
+ 		decrement_frame_counter_nolock();
++	}
+ }
+ 
+ void Device::submit_discard(CommandBufferHandle &cmd)
+@@ -1348,7 +1356,7 @@ QueueIndices Device::get_physical_queue_type(CommandBuffer::Type queue_type) con
+ 	return QueueIndices(queue_type);
+ }
+ 
+-void Device::submit_nolock(CommandBufferHandle cmd, Fence *fence, unsigned semaphore_count, Semaphore *semaphores)
++VkResult Device::submit_nolock(CommandBufferHandle cmd, Fence *fence, unsigned semaphore_count, Semaphore *semaphores)
+ {
+ 	auto type = cmd->get_command_buffer_type();
+ 	auto physical_type = get_physical_queue_type(type);
+@@ -1372,22 +1380,23 @@ void Device::submit_nolock(CommandBufferHandle cmd, Fence *fence, unsigned semap
+ 	cmd->end();
+ 	submissions.push_back(std::move(cmd));
+ 
+-	InternalFence signalled_fence;
++	InternalFence signalled_fence = {};
++	VkResult result = VK_SUCCESS;
+ 
+ 	if (fence || semaphore_count)
+ 	{
+-		submit_queue(physical_type, fence ? &signalled_fence : nullptr,
+-		             nullptr,
+-		             semaphore_count, semaphores,
+-		             profiled_submit ? 0 : -1);
++		result = submit_queue(physical_type, fence ? &signalled_fence : nullptr,
++		                      nullptr,
++		                      semaphore_count, semaphores,
++		                      profiled_submit ? 0 : -1);
+ 	}
+ 
+-	if (fence)
++	if (fence && (result == VK_SUCCESS || result == VK_TIMEOUT))
+ 	{
+ 		VK_ASSERT(!*fence);
+ 		if (signalled_fence.value)
+ 			*fence = Fence(handle_pool.fences.allocate(this, signalled_fence.value, signalled_fence.timeline));
+-		else
++		else if (signalled_fence.fence != VK_NULL_HANDLE)
+ 			*fence = Fence(handle_pool.fences.allocate(this, signalled_fence.fence));
+ 	}
+ 
+@@ -1404,6 +1413,7 @@ void Device::submit_nolock(CommandBufferHandle cmd, Fence *fence, unsigned semap
+ 	}
+ 
+ 	decrement_frame_counter_nolock();
++	return result;
+ }
+ 
+ void Device::submit_external(CommandBuffer::Type type)
+@@ -1425,24 +1435,26 @@ void Device::submit_empty_nolock(QueueIndices physical_type, Fence *fence,
+ {
+ 	InternalFence signalled_fence = {};
+ 
+-	submit_queue(physical_type, fence ? &signalled_fence : nullptr, semaphore,
+-	             0, nullptr, profiling_iteration);
++	auto result = submit_queue(physical_type, fence ? &signalled_fence : nullptr, semaphore,
++	                           0, nullptr, profiling_iteration);
+ 
+-	if (fence)
++	if (fence && (result == VK_SUCCESS || result == VK_TIMEOUT))
+ 	{
+ 		if (signalled_fence.value)
+ 			*fence = Fence(handle_pool.fences.allocate(this, signalled_fence.value, signalled_fence.timeline));
+-		else
++		else if (signalled_fence.fence != VK_NULL_HANDLE)
+ 			*fence = Fence(handle_pool.fences.allocate(this, signalled_fence.fence));
+ 	}
+ }
+ 
+-void Device::submit_empty_inner(QueueIndices physical_type, InternalFence *fence,
+-                                SemaphoreHolder *external_semaphore,
+-                                unsigned semaphore_count, Semaphore *semaphores)
++VkResult Device::submit_empty_inner(QueueIndices physical_type, InternalFence *fence,
++                                    SemaphoreHolder *external_semaphore,
++                                    unsigned semaphore_count, Semaphore *semaphores)
+ {
+ 	auto &data = queue_data[physical_type];
+ 	VkSemaphore timeline_semaphore = data.timeline_semaphore;
++	uint64_t prev_timeline = data.current_timeline;
++	uint64_t prev_frame_fence = frame().timeline_fences[physical_type];
+ 	uint64_t timeline_value = ++data.current_timeline;
+ 	VkQueue queue = queue_info.queues[physical_type];
+ 	frame().timeline_fences[physical_type] = data.current_timeline;
+@@ -1470,21 +1482,73 @@ void Device::submit_empty_inner(QueueIndices physical_type, InternalFence *fence
+ 	if (fence)
+ 		fence->fence = cleared_fence;
+ 
++	bool idle_established = true;
+ 	auto start_ts = write_calibrated_timestamp_nolock();
+-	auto result = submit_batches(composer, queue, cleared_fence);
++	auto result = submit_batches(composer, queue, cleared_fence, -1, &idle_established);
+ 	auto end_ts = write_calibrated_timestamp_nolock();
+ 	register_time_interval_nolock("CPU", std::move(start_ts), std::move(end_ts), "submit");
+ 
+-	emit_implicit_sync_to_queues(physical_type);
+-
+ 	if (result != VK_SUCCESS)
+ 		LOGE("vkQueueSubmit2 failed (code: %d).\n", int(result));
+ 
+ 	if (result == VK_ERROR_DEVICE_LOST)
+ 		managers.breadcrumbs.notify_device_hung();
+ 
++	if (result != VK_SUCCESS)
++	{
++		frame().has_failed_submission = true;
++		if (!idle_established)
++		{
++			if (!fence && cleared_fence != VK_NULL_HANDLE)
++				frame().wait_and_recycle_fences.push_back(cleared_fence);
++			return VK_TIMEOUT;
++		}
++		data.current_timeline = prev_timeline;
++		frame().timeline_fences[physical_type] = prev_frame_fence;
++		if (cleared_fence != VK_NULL_HANDLE)
++		{
++			if (result == VK_ERROR_DEVICE_LOST)
++			{
++				if (table->vkResetFences(device, 1, &cleared_fence) == VK_SUCCESS)
++					managers.fence.recycle_fence(cleared_fence);
++				else
++					table->vkDestroyFence(device, cleared_fence, nullptr);
++			}
++			else
++			{
++				managers.fence.recycle_fence(cleared_fence);
++			}
++		}
++		if (fence)
++		{
++			fence->fence = VK_NULL_HANDLE;
++			fence->timeline = VK_NULL_HANDLE;
++			fence->value = 0;
++		}
++		if (external_semaphore && external_semaphore->is_signalled())
++			external_semaphore->wait_external();
++		for (unsigned i = 0; i < semaphore_count; i++)
++		{
++			if (semaphores[i])
++			{
++				if (semaphores[i]->is_owned())
++				{
++					semaphores[i]->set_internal_sync_object();
++					if (semaphores[i]->is_signalled())
++						semaphores[i]->wait_external();
++				}
++				semaphores[i].reset();
++			}
++		}
++		return result;
++	}
++
++	emit_implicit_sync_to_queues(physical_type);
++
+ 	if (!ext.vk12_features.timelineSemaphore)
+ 		data.need_fence = true;
++
++	return VK_SUCCESS;
+ }
+ 
+ Fence Device::request_legacy_fence()
+@@ -1847,7 +1911,8 @@ VkResult Device::queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo2
+     }
+ }
+ 
+-VkResult Device::submit_batches(Helper::BatchComposer &composer, VkQueue queue, VkFence fence, int profiling_iteration)
++VkResult Device::submit_batches(Helper::BatchComposer &composer, VkQueue queue, VkFence fence, int profiling_iteration,
++                                bool *idle_established)
+ {
+ 	auto &submits = composer.bake(profiling_iteration);
+ 	if (queue_lock_callback)
+@@ -1855,17 +1920,31 @@ VkResult Device::submit_batches(Helper::BatchComposer &composer, VkQueue queue,
+ 
+ 	VkResult result = queue_submit(queue, uint32_t(submits.size()), submits.data(), fence);
+ 
+-	if (ImplementationQuirks::get().queue_wait_on_submission)
+-		table->vkQueueWaitIdle(queue);
++	if (result == VK_ERROR_DEVICE_LOST)
++	{
++		// Per Vulkan Lost Device rules, a lost submit is not a completed wait: establish queue idle under
++		// submission serialization before rolling back timelines, recycling sync objects, or retiring resources.
++		VkResult idle_result = table->vkQueueWaitIdle(queue);
++		if (idle_established)
++			*idle_established = (idle_result == VK_SUCCESS || idle_result == VK_ERROR_DEVICE_LOST);
++	}
++	else
++	{
++		if (ImplementationQuirks::get().queue_wait_on_submission)
++			table->vkQueueWaitIdle(queue);
++		if (idle_established)
++			*idle_established = true;
++	}
++
+ 	if (queue_unlock_callback)
+ 		queue_unlock_callback();
+ 
+ 	return result;
+ }
+ 
+-void Device::submit_queue(QueueIndices physical_type, InternalFence *fence,
+-                          SemaphoreHolder *external_semaphore,
+-                          unsigned semaphore_count, Semaphore *semaphores, int profiling_iteration)
++VkResult Device::submit_queue(QueueIndices physical_type, InternalFence *fence,
++                              SemaphoreHolder *external_semaphore,
++                              unsigned semaphore_count, Semaphore *semaphores, int profiling_iteration)
+ {
+ 	auto &data = queue_data[physical_type];
+ 	Util::for_each_bit(data.has_incoming_queue_dependencies, [&](unsigned bits) {
+@@ -1879,8 +1958,8 @@ void Device::submit_queue(QueueIndices physical_type, InternalFence *fence,
+ 	if (submissions.empty())
+ 	{
+ 		if (fence || semaphore_count || external_semaphore || data.implicit_sync_to_queues || !data.wait_semaphores.empty())
+-			submit_empty_inner(physical_type, fence, external_semaphore, semaphore_count, semaphores);
+-		return;
++			return submit_empty_inner(physical_type, fence, external_semaphore, semaphore_count, semaphores);
++		return VK_SUCCESS;
+ 	}
+ 
+ 	if (get_device_features().supports_low_latency2_nv &&
+@@ -1895,6 +1974,8 @@ void Device::submit_queue(QueueIndices physical_type, InternalFence *fence,
+ 	}
+ 
+ 	VkSemaphore timeline_semaphore = data.timeline_semaphore;
++	uint64_t prev_timeline = data.current_timeline;
++	uint64_t prev_frame_fence = frame().timeline_fences[physical_type];
+ 	uint64_t timeline_value = ++data.current_timeline;
+ 
+ 	VkQueue queue = queue_info.queues[physical_type];
+@@ -1970,8 +2051,9 @@ void Device::submit_queue(QueueIndices physical_type, InternalFence *fence,
+ 	emit_queue_signals(composer, external_semaphore, timeline_semaphore, timeline_value,
+ 	                   fence, semaphore_count, semaphores);
+ 
++	bool idle_established = true;
+ 	auto start_ts = write_calibrated_timestamp_nolock();
+-	auto result = submit_batches(composer, queue, cleared_fence, profiling_iteration);
++	auto result = submit_batches(composer, queue, cleared_fence, profiling_iteration, &idle_established);
+ 	auto end_ts = write_calibrated_timestamp_nolock();
+ 	register_time_interval_nolock("CPU", std::move(start_ts), std::move(end_ts), "submit");
+ 
+@@ -1983,10 +2065,61 @@ void Device::submit_queue(QueueIndices physical_type, InternalFence *fence,
+ 
+ 	submissions.clear();
+ 
++	if (result != VK_SUCCESS)
++	{
++		frame().has_failed_submission = true;
++		if (!idle_established)
++		{
++			if (!fence && cleared_fence != VK_NULL_HANDLE)
++				frame().wait_and_recycle_fences.push_back(cleared_fence);
++			return VK_TIMEOUT;
++		}
++		data.current_timeline = prev_timeline;
++		frame().timeline_fences[physical_type] = prev_frame_fence;
++		if (cleared_fence != VK_NULL_HANDLE)
++		{
++			if (result == VK_ERROR_DEVICE_LOST)
++			{
++				if (table->vkResetFences(device, 1, &cleared_fence) == VK_SUCCESS)
++					managers.fence.recycle_fence(cleared_fence);
++				else
++					table->vkDestroyFence(device, cleared_fence, nullptr);
++			}
++			else
++			{
++				managers.fence.recycle_fence(cleared_fence);
++			}
++		}
++		if (fence)
++		{
++			fence->fence = VK_NULL_HANDLE;
++			fence->timeline = VK_NULL_HANDLE;
++			fence->value = 0;
++		}
++		if (external_semaphore && external_semaphore->is_signalled())
++			external_semaphore->wait_external();
++		for (unsigned i = 0; i < semaphore_count; i++)
++		{
++			if (semaphores[i])
++			{
++				if (semaphores[i]->is_owned())
++				{
++					semaphores[i]->set_internal_sync_object();
++					if (semaphores[i]->is_signalled())
++						semaphores[i]->wait_external();
++				}
++				semaphores[i].reset();
++			}
++		}
++		return result;
++	}
++
+ 	emit_implicit_sync_to_queues(physical_type);
+ 
+ 	if (!ext.vk12_features.timelineSemaphore)
+ 		data.need_fence = true;
++
++	return VK_SUCCESS;
+ }
+ 
+ void Device::flush_frame_nolock(QueueIndices physical_type)
+@@ -3057,7 +3190,7 @@ void Device::PerFrame::begin()
+ 	if (!in_destructor)
+ 		wait_fence_ts = device.write_calibrated_timestamp_nolock();
+ 
+-	wait(UINT64_MAX);
++	bool wait_ok = wait(UINT64_MAX);
+ 
+ 	if (!in_destructor)
+ 	{
+@@ -3070,8 +3203,10 @@ void Device::PerFrame::begin()
+ 		for (auto &pool : cmd_pool)
+ 			pool.begin();
+ 
+-	query_pool_ts.begin();
+-	query_pool_rtas.begin();
++	bool discard_queries = has_failed_submission || !wait_ok;
++	has_failed_submission = false;
++	query_pool_ts.begin(discard_queries);
++	query_pool_rtas.begin(discard_queries);
+ 
+ 	for (auto &channel : debug_channels)
+ 		device.parse_debug_channel(channel);
+diff --git a/vulkan/device.hpp b/vulkan/device.hpp
+index 3b856be..32c1710 100644
+--- a/vulkan/device.hpp
++++ b/vulkan/device.hpp
+@@ -315,6 +315,8 @@ public:
+ 
+ 	void submit(CommandBufferHandle &cmd, Fence *fence = nullptr,
+ 	            unsigned semaphore_count = 0, Semaphore *semaphore = nullptr);
++	VkResult submit_checked(CommandBufferHandle &cmd, Fence *fence = nullptr,
++	                        unsigned semaphore_count = 0, Semaphore *semaphore = nullptr);
+ 
+ 	void submit_empty(CommandBuffer::Type type,
+ 	                  Fence *fence = nullptr,
+@@ -675,6 +677,7 @@ private:
+ 		uint64_t timeline_fences[QUEUE_INDEX_COUNT] = {};
+ 
+ 		QueryPool query_pool_ts, query_pool_rtas;
++		bool has_failed_submission = false;
+ 
+ 		std::vector<BufferBlock> vbo_blocks;
+ 		std::vector<BufferBlock> ibo_blocks;
+@@ -766,11 +769,11 @@ private:
+ 		uint64_t value;
+ 	};
+ 
+-	void submit_queue(QueueIndices physical_type, InternalFence *fence,
+-	                  SemaphoreHolder *external_semaphore = nullptr,
+-	                  unsigned semaphore_count = 0,
+-	                  Semaphore *semaphore = nullptr,
+-	                  int profiled_iteration = -1);
++	VkResult submit_queue(QueueIndices physical_type, InternalFence *fence,
++	                      SemaphoreHolder *external_semaphore = nullptr,
++	                      unsigned semaphore_count = 0,
++	                      Semaphore *semaphore = nullptr,
++	                      int profiled_iteration = -1);
+ 
+ 	PerFrame &frame()
+ 	{
+@@ -819,10 +822,10 @@ private:
+ 	std::function<void ()> queue_lock_callback;
+ 	std::function<void ()> queue_unlock_callback;
+ 	void flush_frame_nolock(QueueIndices physical_type);
+-	void submit_empty_inner(QueueIndices type, InternalFence *fence,
+-	                        SemaphoreHolder *external_semaphore,
+-	                        unsigned semaphore_count,
+-	                        Semaphore *semaphore);
++	VkResult submit_empty_inner(QueueIndices type, InternalFence *fence,
++	                            SemaphoreHolder *external_semaphore,
++	                            unsigned semaphore_count,
++	                            Semaphore *semaphore);
+ 
+ 	void collect_wait_semaphores(QueueData &data, Helper::WaitSemaphores &semaphores);
+ 	void emit_queue_signals(Helper::BatchComposer &composer,
+@@ -831,7 +834,7 @@ private:
+ 	                        unsigned semaphore_count, Semaphore *semaphores);
+ 	void emit_implicit_sync_to_queues(QueueIndices physical_type);
+ 	VkResult submit_batches(Helper::BatchComposer &composer, VkQueue queue, VkFence fence,
+-	                        int profiling_iteration = -1);
++	                        int profiling_iteration = -1, bool *idle_established = nullptr);
+ 	VkResult queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence);
+ 
+ 	void destroy_buffer(VkBuffer buffer);
+@@ -874,8 +877,8 @@ private:
+ 	CommandBufferHandle request_command_buffer_nolock(unsigned thread_index, CommandBuffer::Type type, bool profiled);
+ 	void submit_discard_nolock(CommandBufferHandle &cmd);
+ 	void submit_and_sync_to_queues(CommandBufferHandle &cmd, uint32_t sync_to_queues);
+-	void submit_nolock(CommandBufferHandle cmd, Fence *fence,
+-	                   unsigned semaphore_count, Semaphore *semaphore);
++	VkResult submit_nolock(CommandBufferHandle cmd, Fence *fence,
++	                       unsigned semaphore_count, Semaphore *semaphore);
+ 	void submit_empty_nolock(QueueIndices physical_type, Fence *fence,
+ 	                         SemaphoreHolder *semaphore, int profiling_iteration);
+ 	void add_wait_semaphore_nolock(QueueIndices type, Semaphore semaphore,
+diff --git a/vulkan/fence.cpp b/vulkan/fence.cpp
+index b6900cf..2bd9602 100644
+--- a/vulkan/fence.cpp
++++ b/vulkan/fence.cpp
+@@ -106,7 +106,12 @@ void FenceHolder::wait()
+ 
+ bool FenceHolder::wait_timeout(uint64_t timeout)
+ {
+-	bool ret;
++	return wait_timeout_result(timeout) == VK_SUCCESS;
++}
++
++VkResult FenceHolder::wait_timeout_result(uint64_t timeout)
++{
++	VkResult res = VK_SUCCESS;
+ 	auto &table = device->get_device_table();
+ 
+ 	// Waiting for the same VkFence in parallel is not allowed, and there seems to be some shenanigans on Intel
+@@ -114,7 +119,7 @@ bool FenceHolder::wait_timeout(uint64_t timeout)
+ 	std::lock_guard<std::mutex> holder{lock};
+ 
+ 	if (observed_wait)
+-		return true;
++		return VK_SUCCESS;
+ 
+ 	if (timeline_value != 0)
+ 	{
+@@ -123,8 +128,9 @@ bool FenceHolder::wait_timeout(uint64_t timeout)
+ 		if (timeout == 0)
+ 		{
+ 			uint64_t current_value = 0;
+-			ret = table.vkGetSemaphoreCounterValue(device->get_device(), timeline_semaphore, &current_value) == VK_SUCCESS &&
+-			      current_value >= timeline_value;
++			res = table.vkGetSemaphoreCounterValue(device->get_device(), timeline_semaphore, &current_value);
++			if (res == VK_SUCCESS && current_value < timeline_value)
++				res = VK_TIMEOUT;
+ 		}
+ 		else
+ 		{
+@@ -132,20 +138,28 @@ bool FenceHolder::wait_timeout(uint64_t timeout)
+ 			info.semaphoreCount = 1;
+ 			info.pSemaphores = &timeline_semaphore;
+ 			info.pValues = &timeline_value;
+-			ret = table.vkWaitSemaphores(device->get_device(), &info, timeout) == VK_SUCCESS;
++			res = table.vkWaitSemaphores(device->get_device(), &info, timeout);
+ 		}
+ 	}
+ 	else
+ 	{
+ 		if (timeout == 0)
+-			ret = table.vkGetFenceStatus(device->get_device(), fence) == VK_SUCCESS;
++		{
++			res = table.vkGetFenceStatus(device->get_device(), fence);
++			if (res == VK_NOT_READY)
++				res = VK_TIMEOUT;
++		}
+ 		else
+-			ret = table.vkWaitForFences(device->get_device(), 1, &fence, VK_TRUE, timeout) == VK_SUCCESS;
++		{
++			res = table.vkWaitForFences(device->get_device(), 1, &fence, VK_TRUE, timeout);
++		}
+ 	}
+ 
+-	if (ret)
++	if (res == VK_SUCCESS)
+ 		observed_wait = true;
+-	return ret;
++	else if (res == VK_ERROR_DEVICE_LOST)
++		device->managers.breadcrumbs.notify_device_hung();
++	return res;
+ }
+ 
+ void FenceHolderDeleter::operator()(Vulkan::FenceHolder *fence)
+diff --git a/vulkan/fence.hpp b/vulkan/fence.hpp
+index 5e45e6e..2120ba9 100644
+--- a/vulkan/fence.hpp
++++ b/vulkan/fence.hpp
+@@ -47,6 +47,7 @@ public:
+ 	~FenceHolder();
+ 	void wait();
+ 	bool wait_timeout(uint64_t nsec);
++	VkResult wait_timeout_result(uint64_t nsec);
+ 
+ private:
+ 	friend class Util::ObjectPool<FenceHolder>;
+diff --git a/vulkan/query_pool.cpp b/vulkan/query_pool.cpp
+index 64f2b09..889b730 100644
+--- a/vulkan/query_pool.cpp
++++ b/vulkan/query_pool.cpp
+@@ -347,7 +347,7 @@ QueryPool::~QueryPool()
+ 		table.vkDestroyQueryPool(device->get_device(), pool.pool, nullptr);
+ }
+ 
+-void QueryPool::begin()
++void QueryPool::begin(bool discard_results)
+ {
+ 	for (unsigned i = 0; i <= pool_index; i++)
+ 	{
+@@ -358,15 +358,21 @@ void QueryPool::begin()
+ 		if (pool.index == 0)
+ 			continue;
+ 
+-		table.vkGetQueryPoolResults(device->get_device(), pool.pool,
+-		                            0, pool.index,
+-		                            pool.index * sizeof(uint64_t),
+-		                            pool.query_results.data(),
+-		                            sizeof(uint64_t),
+-		                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
++		if (!discard_results)
++		{
++			table.vkGetQueryPoolResults(device->get_device(), pool.pool,
++			                            0, pool.index,
++			                            pool.index * sizeof(uint64_t),
++			                            pool.query_results.data(),
++			                            sizeof(uint64_t),
++			                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
++
++			for (unsigned j = 0; j < pool.index; j++)
++				pool.cookies[j]->signal_value(pool.query_results[j]);
++		}
+ 
+ 		for (unsigned j = 0; j < pool.index; j++)
+-			pool.cookies[j]->signal_value(pool.query_results[j]);
++			pool.cookies[j].reset();
+ 
+ 		if (device->get_device_features().vk12_features.hostQueryReset)
+ 			table.vkResetQueryPool(device->get_device(), pool.pool, 0, pool.index);
+diff --git a/vulkan/query_pool.hpp b/vulkan/query_pool.hpp
+index 3c2e79c..ccc0e89 100644
+--- a/vulkan/query_pool.hpp
++++ b/vulkan/query_pool.hpp
+@@ -136,7 +136,7 @@ public:
+ 	QueryPool(Device *device, VkQueryType type);
+ 	~QueryPool();
+ 
+-	void begin();
++	void begin(bool discard_results = false);
+ 
+ 	QueryPoolHandle write_timestamp(VkCommandBuffer cmd, VkPipelineStageFlags2 stage);
+ 	QueryPoolHandle allocate_query(VkCommandBuffer cmd);

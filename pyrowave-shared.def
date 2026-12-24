@@ -25,6 +25,7 @@ EXPORTS
 	pyrowave_encoder_create
 	pyrowave_encoder_encode_gpu
 	pyrowave_encoder_encode_gpu_scaled
+	pyrowave_encoder_wait_gpu_batch
 	pyrowave_encoder_encode_cpu
 	pyrowave_encoder_set_frame_context
 	pyrowave_encoder_compute_num_packets

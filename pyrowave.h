@@ -51,6 +51,7 @@ typedef enum pyrowave_result
 	PYROWAVE_ERROR_NOT_IMPLEMENTED = -6,
 	PYROWAVE_ERROR_UNSUPPORTED_EXTERNAL_HANDLE = -7,
 	PYROWAVE_ERROR_FAILED_EXTERNAL_HANDLE = -8,
+	PYROWAVE_ERROR_DEVICE_LOST = -9,
 	PYROWAVE_ERROR_INT_MAX = 0x7fffffff
 } pyrowave_result;
 
@@ -487,6 +488,13 @@ pyrowave_encoder_encode_gpu(pyrowave_encoder encoder,
                             const pyrowave_gpu_sync_operation *release,
                             const pyrowave_gpu_buffers *buffers,
                             const pyrowave_rate_control *rate_control);
+
+#define PYROWAVE_GPU_TIMEOUT_NS 1000000000ULL
+
+// Waits once per distinct GPU fence; zero timeout polls retired encoders. Clears fences on PYROWAVE_SUCCESS and
+// PYROWAVE_ERROR_DEVICE_LOST, and retains them on PYROWAVE_TIMEOUT.
+PYROWAVE_PUBLIC_API pyrowave_result
+pyrowave_encoder_wait_gpu_batch(const pyrowave_encoder *encoders, size_t stream_count, uint64_t timeout_ns);
 
 #define PYROWAVE_MAX_FRAME_CONTEXTS 2
 

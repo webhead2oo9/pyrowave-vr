@@ -157,6 +157,9 @@ pyrowave_result pyrowave_create_device_by_compat(
 	context_opts.lean_memory_mode = true;
 
 	dev->device.set_context(dev->context, context_opts);
+	// Up to four streams (e.g. foveated VR stereo) share one device; five frame contexts let all four submit
+	// without stalling on a sibling's fence.
+	dev->device.init_frame_contexts(5);
 	*device = dev;
 
 	if (global_priority > VK_QUEUE_GLOBAL_PRIORITY_MEDIUM)
@@ -851,12 +854,10 @@ pyrowave_image_get_image_view(pyrowave_image image, VkImageAspectFlagBits aspect
 
 void pyrowave_image_destroy(pyrowave_image image)
 {
-	auto *device = image->device;
+	Util::register_thread_index(0);
 	Util::set_thread_logging_interface(&null_logger);
+	// Defer destruction into the current frame context; encoder/decoder destroy retires all contexts in one pass.
 	delete image;
-
-	// Pump frame contexts through to make sure memory gets freed eventually.
-	device->next_frame_context();
 }
 
 struct pyrowave_encoder_opaque
@@ -1017,6 +1018,45 @@ static void pyrowave_device_signal_semaphore(Device *device, CommandBuffer::Type
 	}
 }
 
+static pyrowave_result pyrowave_result_from_vk(VkResult result)
+{
+	switch (result)
+	{
+	case VK_SUCCESS:
+		return PYROWAVE_SUCCESS;
+	case VK_TIMEOUT:
+		return PYROWAVE_TIMEOUT;
+	case VK_ERROR_DEVICE_LOST:
+		return PYROWAVE_ERROR_DEVICE_LOST;
+	case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+	case VK_ERROR_OUT_OF_HOST_MEMORY:
+		return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+	default:
+		return PYROWAVE_ERROR_GENERIC;
+	}
+}
+
+static VkResult pyrowave_submit_cmd(Device *device, CommandBufferHandle &cmd, Fence *fence = nullptr,
+                                    unsigned semaphore_count = 0, Semaphore *semaphores = nullptr)
+{
+#ifdef PYROWAVE_GRANITE_SUBMIT_CHECKED
+	return device->submit_checked(cmd, fence, semaphore_count, semaphores);
+#else
+	device->submit(cmd, fence, semaphore_count, semaphores);
+	return VK_SUCCESS;
+#endif
+}
+
+static VkResult pyrowave_wait_fence_timeout(FenceHolder &fence, uint64_t timeout_ns)
+{
+#ifdef PYROWAVE_GRANITE_SUBMIT_CHECKED
+	return fence.wait_timeout_result(timeout_ns);
+#else
+	return fence.wait_timeout(timeout_ns) ? VK_SUCCESS : VK_TIMEOUT;
+#endif
+}
+
 static pyrowave_result
 pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
                                   const pyrowave_gpu_sync_operation *acquire,
@@ -1057,8 +1097,8 @@ pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
 
 	auto target_bitstream_size = rate_control->maximum_bitstream_size & ~VkDeviceSize(3u);
 
-	// Check for bogus sizes.
-	if (target_bitstream_size > UINT32_MAX || target_bitstream_size == 0)
+	// Check for bogus sizes (packetization requires at least the mandatory 8-byte start-of-frame header).
+	if (target_bitstream_size > UINT32_MAX || target_bitstream_size < 8)
 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
 
 	bufinfo.size = target_bitstream_size + encoder->encoder.get_meta_required_size();
@@ -1115,7 +1155,7 @@ pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
 			cmd->release_image_barrier(*release->images[i].image->img,
 									   VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
 									   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-									   VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+									   VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
 									   release->images[i].queue_family_index);
 		}
 	}
@@ -1143,11 +1183,15 @@ pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
 	else if (context.upload_images[0])
 	{
 		context.upload_semaphore.reset();
-		device->submit(cmd, &context.queued_fence, 1, &context.upload_semaphore);
+		VkResult submit_res = pyrowave_submit_cmd(device, cmd, &context.queued_fence, 1, &context.upload_semaphore);
+		if (submit_res != VK_SUCCESS)
+			return pyrowave_result_from_vk(submit_res);
 	}
 	else
 	{
-		device->submit(cmd, &context.queued_fence);
+		VkResult submit_res = pyrowave_submit_cmd(device, cmd, &context.queued_fence);
+		if (submit_res != VK_SUCCESS)
+			return pyrowave_result_from_vk(submit_res);
 	}
 
 	pyrowave_device_signal_semaphore(device, encoder->pyro_device->queue_type, release);
@@ -1162,6 +1206,15 @@ pyrowave_encoder_encode_gpu(pyrowave_encoder encoder,
                             const pyrowave_gpu_buffers *buffers,
                             const pyrowave_rate_control *rate_control)
 {
+	Util::register_thread_index(0);
+	Util::set_thread_logging_interface(&null_logger);
+	if (encoder->pyro_device->cmd && (acquire || release))
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+	// Packetization requires at least the mandatory 8-byte start-of-frame header.
+	auto target_bitstream_size = rate_control->maximum_bitstream_size & ~VkDeviceSize(3u);
+	if (target_bitstream_size > UINT32_MAX || target_bitstream_size < 8)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
 	auto *device = encoder->device;
 	WrappedViewBuffers views = {};
 	if (!views.wrap(device, buffers, VK_IMAGE_USAGE_SAMPLED_BIT))
@@ -1170,6 +1223,57 @@ pyrowave_encoder_encode_gpu(pyrowave_encoder encoder,
 	device->next_frame_context();
 	pyrowave_device_wait_semaphore(device, encoder->pyro_device->queue_type, acquire, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, views, rate_control);
+}
+
+pyrowave_result
+pyrowave_encoder_wait_gpu_batch(const pyrowave_encoder *encoders, size_t stream_count, uint64_t timeout_ns)
+{
+	Util::register_thread_index(0);
+	Util::set_thread_logging_interface(&null_logger);
+
+	if (!encoders || stream_count == 0 || stream_count > 4)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+	const void *waited[4] = {};
+	size_t waited_count = 0;
+	for (size_t i = 0; i < stream_count; i++)
+	{
+		if (!encoders[i])
+			return PYROWAVE_ERROR_INVALID_ARGUMENT;
+		auto &context = encoders[i]->contexts[encoders[i]->context];
+		if (!context.queued_fence)
+			continue;
+		const void *raw = context.queued_fence.get();
+		bool already_waited = false;
+		for (size_t j = 0; j < waited_count; j++)
+		{
+			if (waited[j] == raw)
+			{
+				already_waited = true;
+				break;
+			}
+		}
+		if (!already_waited)
+		{
+			VkResult wait_res = pyrowave_wait_fence_timeout(*context.queued_fence, timeout_ns);
+			if (wait_res != VK_SUCCESS)
+			{
+				if (wait_res == VK_ERROR_DEVICE_LOST)
+				{
+					for (size_t k = 0; k < stream_count; k++)
+						if (encoders[k])
+							encoders[k]->contexts[encoders[k]->context].queued_fence.reset();
+					return PYROWAVE_ERROR_DEVICE_LOST;
+				}
+				return PYROWAVE_TIMEOUT;
+			}
+			if (waited_count < 4)
+				waited[waited_count++] = raw;
+		}
+	}
+	for (size_t i = 0; i < stream_count; i++)
+		encoders[i]->contexts[encoders[i]->context].queued_fence.reset();
+	return PYROWAVE_SUCCESS;
 }
 
 pyrowave_result
@@ -1556,8 +1660,9 @@ pyrowave_encoder_compute_num_packets_with_padding(
 	Util::set_thread_logging_interface(&null_logger);
 
 	auto &context = encoder->contexts[encoder->context];
-	if (context.queued_fence)
-		context.queued_fence->wait();
+	auto wait_status = pyrowave_encoder_wait_gpu_batch(&encoder, 1, PYROWAVE_GPU_TIMEOUT_NS);
+	if (wait_status != PYROWAVE_SUCCESS)
+		return wait_status;
 
 	if (!context.queued_meta)
 		return PYROWAVE_ERROR_GENERIC;
@@ -1586,8 +1691,9 @@ pyrowave_encoder_compute_num_critical_packets(
 	if (bands < 0 || bands > 4)
 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
 
-	if (context.queued_fence)
-		context.queued_fence->wait();
+	auto wait_status = pyrowave_encoder_wait_gpu_batch(&encoder, 1, PYROWAVE_GPU_TIMEOUT_NS);
+	if (wait_status != PYROWAVE_SUCCESS)
+		return wait_status;
 
 	if (!context.queued_meta)
 		return PYROWAVE_ERROR_GENERIC;
@@ -1607,8 +1713,9 @@ pyrowave_encoder_packetize_with_padding(
 
 	auto &context = encoder->contexts[encoder->context];
 
-	if (context.queued_fence)
-		context.queued_fence->wait();
+	auto wait_status = pyrowave_encoder_wait_gpu_batch(&encoder, 1, PYROWAVE_GPU_TIMEOUT_NS);
+	if (wait_status != PYROWAVE_SUCCESS)
+		return wait_status;
 
 	if (!context.queued_meta || !context.queued_bitstream)
 		return PYROWAVE_ERROR_GENERIC;
@@ -1632,8 +1739,9 @@ pyrowave_encoder_get_mapped_raw_bitstream(
 
 	auto &context = encoder->contexts[encoder->context];
 
-	if (context.queued_fence)
-		context.queued_fence->wait();
+	auto wait_status = pyrowave_encoder_wait_gpu_batch(&encoder, 1, PYROWAVE_GPU_TIMEOUT_NS);
+	if (wait_status != PYROWAVE_SUCCESS)
+		return wait_status;
 
 	if (!context.queued_meta || !context.queued_bitstream)
 		return PYROWAVE_ERROR_GENERIC;
@@ -1667,8 +1775,9 @@ pyrowave_encoder_compute_block_active_words(pyrowave_encoder encoder,
 
 	auto &context = encoder->contexts[encoder->context];
 
-	if (context.queued_fence)
-		context.queued_fence->wait();
+	auto wait_status = pyrowave_encoder_wait_gpu_batch(&encoder, 1, PYROWAVE_GPU_TIMEOUT_NS);
+	if (wait_status != PYROWAVE_SUCCESS)
+		return wait_status;
 
 	if (!context.queued_meta)
 		return PYROWAVE_ERROR_GENERIC;
@@ -1700,9 +1809,11 @@ void pyrowave_encoder_set_csf_params(pyrowave_encoder encoder, float cpd_nyquist
 void pyrowave_encoder_destroy(pyrowave_encoder encoder)
 {
 	auto *device = encoder->device;
+	Util::register_thread_index(0);
 	Util::set_thread_logging_interface(&null_logger);
 	delete encoder;
-	device->next_frame_context();
+	for (unsigned i = 0, n = device->get_num_frame_contexts(); i < n; i++)
+		device->next_frame_context();
 }
 
 struct pyrowave_decoder_opaque
@@ -2116,8 +2227,10 @@ void pyrowave_decoder_set_ycbcr_scaling_factor(pyrowave_decoder decoder, float f
 void pyrowave_decoder_destroy(pyrowave_decoder decoder)
 {
 	auto *device = decoder->device;
+	Util::register_thread_index(0);
 	Util::set_thread_logging_interface(&null_logger);
 	delete decoder;
-	device->next_frame_context();
+	for (unsigned i = 0, n = device->get_num_frame_contexts(); i < n; i++)
+		device->next_frame_context();
 }
 }

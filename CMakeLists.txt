@@ -35,6 +35,7 @@ set_target_properties(pyrowave PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 option(PYROWAVE_DEVEL "Build PyroWave as a standalone sandbox with development tooling." OFF)
 option(PYROWAVE_UTILS "Build PyroWave with extra runtime tooling." OFF)
+option(PYROWAVE_GRANITE_SUBMIT_CHECKED "Enable VkResult propagation from Granite submit_checked()/wait_timeout_result() (requires patches/granite_submit_result.patch)." OFF)
 
 option(PYROWAVE_FP32_STORAGE "Configure for full FP32 and extended precision." OFF)
 option(PYROWAVE_FP32_MATH "Configure for FP32 arithmetic, but reduced range storage." ON)
@@ -127,6 +128,9 @@ if (${PROJECT_IS_TOP_LEVEL})
             Granite/video/scaler.cpp Granite/video/scaler.hpp shaders/slangmosh_scaler.hpp)
     target_link_libraries(pyrowave-shared PRIVATE pyrowave granite-vulkan granite-math)
     target_compile_definitions(pyrowave-shared PRIVATE PYROWAVE_EXPORT_SYMBOLS)
+    if (PYROWAVE_GRANITE_SUBMIT_CHECKED)
+        target_compile_definitions(pyrowave-shared PRIVATE PYROWAVE_GRANITE_SUBMIT_CHECKED=1)
+    endif()
     target_compile_options(pyrowave-shared PRIVATE ${PYROWAVE_CXX_FLAGS})
     target_include_directories(pyrowave-shared PRIVATE shaders Granite/video)
 
