@@ -31,6 +31,7 @@ EXPORTS
 	pyrowave_encoder_compute_num_packets_with_padding
 	pyrowave_encoder_compute_num_critical_packets
 	pyrowave_encoder_set_ycbcr_scaling_factor
+	pyrowave_encoder_set_csf_params
 	pyrowave_encoder_packetize
 	pyrowave_encoder_packetize_with_padding
 	pyrowave_encoder_get_mapped_raw_bitstream

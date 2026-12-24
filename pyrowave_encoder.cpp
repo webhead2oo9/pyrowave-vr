@@ -106,6 +106,8 @@ struct Encoder::Impl final : public WaveletBuffers
 	void compute_block_active_words(int bands, uint32_t *words, size_t word_count, const void *mapped_meta) const;
 
 	uint32_t sequence_count = 0;
+	float csf_cpd_nyquist = 0.34f * 96.0f;
+	float csf_chroma_cpd_scale = 1.0f;
 };
 
 float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, int band) const
@@ -114,14 +116,10 @@ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, in
 	float horiz_midpoint = (band & 1) ? 0.75f : 0.25f;
 	float vert_midpoint = (band & 2) ? 0.75f : 0.25f;
 
-	// Normal PC monitors.
-	constexpr float dpi = 96.0f;
-	// Compromise between couch gaming and desktop.
-	constexpr float viewing_distance = 1.0f;
-	constexpr float cpd_nyquist = 0.34f * viewing_distance * dpi;
-
 	float cpd = std::sqrt(horiz_midpoint * horiz_midpoint + vert_midpoint * vert_midpoint) *
-	                  cpd_nyquist * std::exp2(-float(level));
+	                  csf_cpd_nyquist * std::exp2(-float(level));
+	if (component != 0 && level != DecompositionLevels - 1)
+		cpd *= csf_chroma_cpd_scale;
 
 	// Don't allow a situation where we're quantizing LL band hard.
 	cpd = std::max(cpd, 8.0f);
@@ -1266,6 +1264,14 @@ bool Encoder::init(Device *device, int width_, int height_, ChromaSubsampling ch
 bool Encoder::encode(CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers)
 {
 	return impl->encode(cmd, views, buffers);
+}
+
+void Encoder::set_csf_params(float cpd_nyquist, float chroma_cpd_scale)
+{
+	if (std::isfinite(cpd_nyquist) && cpd_nyquist > 0.0f)
+		impl->csf_cpd_nyquist = std::max(1.0f, std::min(128.0f, cpd_nyquist));
+	if (std::isfinite(chroma_cpd_scale) && chroma_cpd_scale > 0.0f)
+		impl->csf_chroma_cpd_scale = std::max(0.25f, std::min(8.0f, chroma_cpd_scale));
 }
 
 const Vulkan::ImageView &Encoder::get_wavelet_band(int component, int level)

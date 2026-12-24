@@ -463,6 +463,12 @@ pyrowave_encoder_create(const pyrowave_encoder_create_info *info, pyrowave_encod
 PYROWAVE_PUBLIC_API void
 pyrowave_encoder_set_ycbcr_scaling_factor(pyrowave_encoder encoder, float factor);
 
+// Overrides the RDO contrast-sensitivity model's Nyquist spatial frequency (cycles/degree; default 0.34 * 96 = 32.64
+// for a 96-DPI desktop display at 1 m) and chroma frequency multiplier (default 1.0; >1 rolls off fine chroma faster
+// than luma). Non-finite or non-positive values keep the current value.
+PYROWAVE_PUBLIC_API void
+pyrowave_encoder_set_csf_params(pyrowave_encoder encoder, float cpd_nyquist, float chroma_cpd_scale);
+
 // Synchronous encode API. For low-latency use cases, overlapping frames in encode is meaningless
 // due to latency and the encoder is so fast anyway. This function will not block, but subsequent functions will.
 // Calling an encode operation with synchronous API clobbers any previous encoded frame.

@@ -1691,6 +1691,12 @@ void pyrowave_encoder_set_ycbcr_scaling_factor(pyrowave_encoder encoder, float f
 	encoder->ycbcr_scaling_factor = factor;
 }
 
+void pyrowave_encoder_set_csf_params(pyrowave_encoder encoder, float cpd_nyquist, float chroma_cpd_scale)
+{
+	if (encoder)
+		encoder->encoder.set_csf_params(cpd_nyquist, chroma_cpd_scale);
+}
+
 void pyrowave_encoder_destroy(pyrowave_encoder encoder)
 {
 	auto *device = encoder->device;
