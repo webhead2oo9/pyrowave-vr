@@ -157,9 +157,13 @@ void encode_dequant(pyrowave_decoder decoder, id<MTLComputeCommandEncoder> enc, 
 
 void encode_idwt_dispatch(pyrowave_decoder decoder, id<MTLComputeCommandEncoder> enc,
                           const IdwtPush &push, id<MTLTexture> input, id<MTLTexture> output,
-                          bool dc_shift)
+                          int input_level, bool dc_shift)
 {
-	[enc setComputePipelineState:decoder->device->idwt_pipeline[dc_shift ? 1 : 0]];
+	id<MTLComputePipelineState> pipeline =
+			(!dc_shift && input_level >= WaveletFP16Levels && decoder->device->idwt_low_res_pipeline) ?
+			decoder->device->idwt_low_res_pipeline :
+			decoder->device->idwt_pipeline[dc_shift ? 1 : 0];
+	[enc setComputePipelineState:pipeline];
 	[enc setBytes:&push length:sizeof(push) atIndex:0];
 	[enc setTexture:input atIndex:0];
 	[enc setTexture:output atIndex:1];
@@ -191,7 +195,7 @@ void encode_idwt_level(pyrowave_decoder decoder, id<MTLComputeCommandEncoder> en
 		{
 			encode_idwt_dispatch(decoder, enc, push,
 			                     decoder->wavelet.component_layer_views[c][input_level],
-			                     planes[c], true);
+			                     planes[c], input_level, true);
 		}
 	}
 	else
@@ -205,7 +209,7 @@ void encode_idwt_level(pyrowave_decoder decoder, id<MTLComputeCommandEncoder> en
 
 			encode_idwt_dispatch(decoder, enc, push,
 			                     decoder->wavelet.component_layer_views[c][input_level],
-			                     output, final_chroma);
+			                     output, input_level, final_chroma);
 		}
 	}
 }

@@ -33,9 +33,11 @@ static bool timestamps_enabled_by_default()
 	return env && *env && strcmp(env, "0") != 0;
 }
 
-MTLPixelFormat wavelet_format(int precision)
+MTLPixelFormat wavelet_format(int precision, int level)
 {
-	return precision == 2 ? MTLPixelFormatR32Float : MTLPixelFormatR16Float;
+	if (precision == 2 || (precision == 1 && level >= WaveletFP16Levels))
+		return MTLPixelFormatR32Float;
+	return MTLPixelFormatR16Float;
 }
 
 const char *result_string(pyrowave_result result)
@@ -335,15 +337,17 @@ id<MTLBlitCommandEncoder> begin_blit_pass(id<MTLCommandBuffer> cmd, TimestampBat
 
 bool WaveletPyramid::init(pyrowave_device device, const BlockLayout &layout)
 {
-	const MTLPixelFormat format = wavelet_format(device->precision);
+	const bool split_fp32 = device->precision == 1;
+	const MTLPixelFormat high_res_format = wavelet_format(device->precision, 0);
+	const int high_res_levels = split_fp32 ? WaveletFP16Levels : DecompositionLevels;
 
 	MTLTextureDescriptor *desc = [MTLTextureDescriptor new];
 	desc.textureType = MTLTextureType2DArray;
-	desc.pixelFormat = format;
+	desc.pixelFormat = high_res_format;
 	desc.width = layout.aligned_width / 2;
 	desc.height = layout.aligned_height / 2;
 	desc.arrayLength = NumFrequencyBandsPerLevel * NumComponents;
-	desc.mipmapLevelCount = DecompositionLevels;
+	desc.mipmapLevelCount = high_res_levels;
 	// PixelFormatView is required to take the per component/per level views below.
 	desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
 	             MTLTextureUsagePixelFormatView;
@@ -356,24 +360,52 @@ bool WaveletPyramid::init(pyrowave_device device, const BlockLayout &layout)
 		return false;
 	}
 
-	texture.label = @"pyrowave-wavelet";
+	texture.label = split_fp32 ? @"pyrowave-wavelet-high-res" : @"pyrowave-wavelet";
+
+	low_res_texture = nil;
+	if (split_fp32)
+	{
+		MTLTextureDescriptor *low_desc = [MTLTextureDescriptor new];
+		low_desc.textureType = MTLTextureType2DArray;
+		low_desc.pixelFormat = MTLPixelFormatR32Float;
+		low_desc.width = (layout.aligned_width / 2) >> WaveletFP16Levels;
+		low_desc.height = (layout.aligned_height / 2) >> WaveletFP16Levels;
+		low_desc.arrayLength = NumFrequencyBandsPerLevel * NumComponents;
+		low_desc.mipmapLevelCount = DecompositionLevels - WaveletFP16Levels;
+		low_desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+		                 MTLTextureUsagePixelFormatView;
+		low_desc.storageMode = MTLStorageModePrivate;
+
+		low_res_texture = [device->mtl newTextureWithDescriptor:low_desc];
+		if (!low_res_texture)
+		{
+			device->log("Failed to allocate low-resolution FP32 wavelet texture.");
+			return false;
+		}
+		low_res_texture.label = @"pyrowave-wavelet-low-res";
+	}
 
 	for (int level = 0; level < DecompositionLevels; level++)
 	{
+		const bool use_low_res = split_fp32 && level >= WaveletFP16Levels;
+		id<MTLTexture> backing = use_low_res ? low_res_texture : texture;
+		const MTLPixelFormat level_format = wavelet_format(device->precision, level);
+		const NSUInteger mip_level = use_low_res ? (level - WaveletFP16Levels) : level;
+
 		for (int component = 0; component < NumComponents; component++)
 		{
 			component_layer_views[component][level] =
-					[texture newTextureViewWithPixelFormat:format
-					                          textureType:MTLTextureType2DArray
-					                               levels:NSMakeRange(level, 1)
-					                               slices:NSMakeRange(NumFrequencyBandsPerLevel * component,
-					                                                  NumFrequencyBandsPerLevel)];
+					[backing newTextureViewWithPixelFormat:level_format
+					                           textureType:MTLTextureType2DArray
+					                                levels:NSMakeRange(mip_level, 1)
+					                                slices:NSMakeRange(NumFrequencyBandsPerLevel * component,
+					                                                   NumFrequencyBandsPerLevel)];
 
 			component_ll_views[component][level] =
-					[texture newTextureViewWithPixelFormat:format
-					                          textureType:MTLTextureType2D
-					                               levels:NSMakeRange(level, 1)
-					                               slices:NSMakeRange(NumFrequencyBandsPerLevel * component, 1)];
+					[backing newTextureViewWithPixelFormat:level_format
+					                           textureType:MTLTextureType2D
+					                                levels:NSMakeRange(mip_level, 1)
+					                                slices:NSMakeRange(NumFrequencyBandsPerLevel * component, 1)];
 
 			if (!component_layer_views[component][level] || !component_ll_views[component][level])
 			{
@@ -508,6 +540,18 @@ pyrowave_result pyrowave_device_create(const pyrowave_device_create_info *info, 
 
 		if (!created->dequant_pipeline || !created->idwt_pipeline[0] || !created->idwt_pipeline[1])
 			return PYROWAVE_ERROR_SHADER_COMPILATION;
+
+		if (created->precision == 1)
+		{
+			id<MTLLibrary> low_res_library =
+					compile_library(created.get(), idwt_msl_source, "idwt (precision 2, low-res)");
+			if (!low_res_library)
+				return PYROWAVE_ERROR_SHADER_COMPILATION;
+			created->idwt_low_res_pipeline = create_pipeline_bool_constant(
+					created.get(), low_res_library, "pyrowave_idwt", IdwtThreadgroupSize, 0, false);
+			if (!created->idwt_low_res_pipeline)
+				return PYROWAVE_ERROR_SHADER_COMPILATION;
+		}
 
 		// The dequant shader's subgroup path assumes a 32 wide SIMD group.
 		if (created->dequant_pipeline.threadExecutionWidth != 32)

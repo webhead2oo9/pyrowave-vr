@@ -41,23 +41,15 @@ constexpr uint32_t ResolveThreadgroupSize = 32;
 
 // Same meaning and same env var as the Vulkan build:
 //   2  FP32 storage and math
-//   1  (default) FP16 storage, FP32 lifting math, half sized threadgroup array
+//   1  (default) FP16 storage on fine levels (0..<WaveletFP16Levels), FP32 storage
+//      and FP32 threadgroup DWT/iDWT on coarse levels (>= WaveletFP16Levels),
+//      FP32 lifting math throughout
 //   0  FP16 throughout
-//
-// 1 is the default because it is both the fastest and essentially free: on an
-// M1 it decodes 1080p roughly 1.4x quicker than FP32 while staying within 1 LSB
-// of the Vulkan decoder. The win is the halved memory traffic through the R16F
-// wavelet pyramid, which is what the decode is bound by above 480p -- 0 is
-// actually slower than 1 despite the half precision arithmetic, and costs
-// accuracy, so it is not recommended.
-//
-// Note 1 is not quite identical to the Vulkan build's: that one additionally
-// splits the low frequency bands into a separate FP32 image, which is not
-// implemented here.
 constexpr int DefaultPrecision = 1;
+constexpr int WaveletFP16Levels = 2;
 
 int requested_precision();
-MTLPixelFormat wavelet_format(int precision);
+MTLPixelFormat wavelet_format(int precision, int level);
 
 const char *result_string(pyrowave_result result);
 
@@ -166,8 +158,13 @@ id<MTLBlitCommandEncoder> begin_blit_pass(id<MTLCommandBuffer> cmd, TimestampBat
 // shared verbatim.
 struct WaveletPyramid
 {
-	// 2D array, NumFrequencyBandsPerLevel * NumComponents layers, DecompositionLevels mips.
+	// 2D array, NumFrequencyBandsPerLevel * NumComponents layers. Holds all
+	// DecompositionLevels mips for precision 0/2, or levels 0..<WaveletFP16Levels
+	// (R16Float) when precision == 1.
 	id<MTLTexture> texture;
+	// Precision 1 only: coarse levels WaveletFP16Levels..<DecompositionLevels in R32Float,
+	// matching Vulkan's wavelet_img_low_res split so coarse DC/LL energy never rounds to FP16.
+	id<MTLTexture> low_res_texture;
 	// 4 layer array views, one per component and level. Written as an image and
 	// sampled as an array.
 	id<MTLTexture> component_layer_views[NumComponents][DecompositionLevels];
@@ -190,10 +187,14 @@ struct pyrowave_device_opaque
 	id<MTLComputePipelineState> dequant_pipeline;
 	// Indexed by the DCShift function constant.
 	id<MTLComputePipelineState> idwt_pipeline[2];
+	// Precision 1 only: FP32 threadgroup iDWT (DCShift = false) for coarse levels >= WaveletFP16Levels.
+	id<MTLComputePipelineState> idwt_low_res_pipeline;
 
 	// Encode. Compiled on demand by the first pyrowave_encoder_create(), so that
-	// decode-only users do not pay for six extra shader compiles.
+	// decode-only users do not pay for extra shader compiles.
 	id<MTLComputePipelineState> dwt_pipeline[2];
+	// Precision 1 only: FP32 threadgroup DWT (DCShift = false) for coarse levels >= WaveletFP16Levels.
+	id<MTLComputePipelineState> dwt_low_res_pipeline;
 	id<MTLComputePipelineState> quant_pipeline;
 	id<MTLComputePipelineState> analyze_pipeline;
 	id<MTLComputePipelineState> analyze_finalize_pipeline;
