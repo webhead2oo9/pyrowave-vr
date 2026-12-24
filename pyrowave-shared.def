@@ -24,6 +24,7 @@ EXPORTS
 	pyrowave_image_destroy
 	pyrowave_encoder_create
 	pyrowave_encoder_encode_gpu
+	pyrowave_encoder_encode_gpu_batch
 	pyrowave_encoder_encode_gpu_scaled
 	pyrowave_encoder_wait_gpu_batch
 	pyrowave_encoder_encode_cpu

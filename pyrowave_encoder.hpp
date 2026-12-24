@@ -13,6 +13,7 @@ class Device;
 class Buffer;
 class ImageView;
 class CommandBuffer;
+class Program;
 }
 
 namespace PyroWave
@@ -36,6 +37,16 @@ public:
 
 	bool init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma);
 	bool encode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers);
+	static bool encode_batch(Vulkan::CommandBuffer &cmd,
+	                         Encoder *const *encoders,
+	                         const ViewBuffers *views,
+	                         const BitstreamBuffers *buffers,
+	                         const size_t *max_sizes,
+	                         const int *bucket_biases,
+	                         size_t stream_count,
+	                         size_t aligned_total,
+	                         Vulkan::Program *joint_program);
+	Vulkan::Buffer *get_bucket_buffer() const;
 	size_t get_ll_max_bytes() const;
 	void set_csf_params(float cpd_nyquist, float chroma_cpd_scale);
 

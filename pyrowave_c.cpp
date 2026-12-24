@@ -10,6 +10,7 @@
 #include "pyrowave_encoder.hpp"
 #include "logging.hpp"
 #include "slangmosh_scaler.hpp"
+#include "joint_rdo_spv.hpp"
 #include "scaler.hpp"
 #include "thread_id.hpp"
 
@@ -45,6 +46,9 @@ struct pyrowave_device_opaque
 	Device device;
 	VkCommandBuffer cmd = VK_NULL_HANDLE;
 	CommandBuffer::Type queue_type = CommandBuffer::Type::Generic;
+	Program *joint_rdo_program = nullptr;
+	const uint32_t *joint_rdo_spirv_ptr = nullptr;
+	size_t joint_rdo_spirv_bytes = 0;
 };
 
 void pyrowave_device_set_command_buffer(pyrowave_device device, VkCommandBuffer cmd)
@@ -1223,6 +1227,228 @@ pyrowave_encoder_encode_gpu(pyrowave_encoder encoder,
 	device->next_frame_context();
 	pyrowave_device_wait_semaphore(device, encoder->pyro_device->queue_type, acquire, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, views, rate_control);
+}
+
+pyrowave_result
+pyrowave_encoder_encode_gpu_batch(pyrowave_device pyro_device,
+                                  const pyrowave_batch_encode_stream *streams,
+                                  size_t stream_count,
+                                  size_t total_bitstream_size,
+                                  const uint32_t *joint_rdo_spirv,
+                                  size_t joint_rdo_spirv_bytes)
+{
+	Util::register_thread_index(0);
+	Util::set_thread_logging_interface(&null_logger);
+
+	if (!pyro_device || !streams || stream_count == 0 || stream_count > 4)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+	auto aligned_total = total_bitstream_size & ~VkDeviceSize(3u);
+	if (aligned_total > UINT32_MAX || aligned_total < 8u * stream_count)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+	if (stream_count > 1)
+	{
+		if (!joint_rdo_spirv && joint_rdo_spirv_bytes == 0)
+		{
+			joint_rdo_spirv = JointRdoSpirv;
+			joint_rdo_spirv_bytes = sizeof(JointRdoSpirv);
+		}
+		else if (!joint_rdo_spirv || joint_rdo_spirv_bytes < 20 || (joint_rdo_spirv_bytes % 4) != 0)
+		{
+			return PYROWAVE_ERROR_INVALID_ARGUMENT;
+		}
+	}
+
+	auto *device = &pyro_device->device;
+	WrappedViewBuffers views[4] = {};
+	Encoder *raw_encoders[4] = {};
+	Encoder::BitstreamBuffers bitstream_buffers[4] = {};
+	size_t max_sizes[4] = {};
+	int bucket_biases[4] = {};
+	size_t meta_sizes[4] = {};
+
+	for (size_t i = 0; i < stream_count; i++)
+	{
+		auto encoder = streams[i].encoder;
+		if (!encoder || !streams[i].buffers || encoder->pyro_device != pyro_device)
+			return PYROWAVE_ERROR_INVALID_ARGUMENT;
+		if (pyro_device->cmd && (streams[i].acquire || streams[i].release))
+			return PYROWAVE_ERROR_INVALID_ARGUMENT;
+		for (size_t j = 0; j < i; j++)
+		{
+			if (streams[j].encoder == encoder)
+				return PYROWAVE_ERROR_INVALID_ARGUMENT;
+		}
+		auto max_size = streams[i].max_bitstream_size & ~VkDeviceSize(3u);
+		if (max_size > UINT32_MAX || max_size < 8)
+			return PYROWAVE_ERROR_INVALID_ARGUMENT;
+		if (!encoder->encoder.get_bucket_buffer())
+			return PYROWAVE_ERROR_GENERIC;
+		raw_encoders[i] = &encoder->encoder;
+		max_sizes[i] = size_t(max_size);
+		bucket_biases[i] = streams[i].bucket_bias < 0 ? 0 : (streams[i].bucket_bias > 24 ? 24 : streams[i].bucket_bias);
+		meta_sizes[i] = encoder->encoder.get_meta_required_size();
+	}
+
+	Program *joint_program = nullptr;
+	if (stream_count > 1)
+	{
+		if (pyro_device->joint_rdo_program &&
+		    pyro_device->joint_rdo_spirv_ptr == joint_rdo_spirv &&
+		    pyro_device->joint_rdo_spirv_bytes == joint_rdo_spirv_bytes)
+		{
+			joint_program = pyro_device->joint_rdo_program;
+		}
+		else
+		{
+			ResourceLayout layout = {};
+			layout.sets[0].storage_buffer_mask = 0x0Fu;
+			for (int i = 0; i < 4; i++)
+				layout.sets[0].meta[i].array_size = 1;
+			layout.push_constant_size = 40;
+			joint_program = device->request_program(joint_rdo_spirv, joint_rdo_spirv_bytes, &layout);
+			if (!joint_program)
+				return PYROWAVE_ERROR_GENERIC;
+			pyro_device->joint_rdo_program = joint_program;
+			pyro_device->joint_rdo_spirv_ptr = joint_rdo_spirv;
+			pyro_device->joint_rdo_spirv_bytes = joint_rdo_spirv_bytes;
+		}
+	}
+
+	for (size_t i = 0; i < stream_count; i++)
+	{
+		auto encoder = streams[i].encoder;
+		if (!views[i].wrap(device, streams[i].buffers, VK_IMAGE_USAGE_SAMPLED_BIT))
+			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+		views[i].range_scale = encoder->ycbcr_scaling_factor;
+
+		auto &context = encoder->contexts[encoder->context];
+		BufferCreateInfo bufinfo = {};
+		bufinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+		                VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+		                VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+
+		bufinfo.size = meta_sizes[i];
+		bufinfo.domain = BufferDomain::CachedHost;
+		if (!context.queued_meta || context.queued_meta->get_create_info().size < bufinfo.size)
+			context.queued_meta = device->create_buffer(bufinfo);
+		if (!context.queued_meta)
+			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+
+		bufinfo.domain = BufferDomain::Device;
+		if (!context.queued_meta_gpu || context.queued_meta_gpu->get_create_info().size < bufinfo.size)
+			context.queued_meta_gpu = device->create_buffer(bufinfo);
+		if (!context.queued_meta_gpu)
+			return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+
+		bufinfo.size = max_sizes[i] + meta_sizes[i];
+		bufinfo.domain = BufferDomain::CachedHost;
+		if (!context.queued_bitstream || context.queued_bitstream->get_create_info().size < bufinfo.size)
+			context.queued_bitstream = device->create_buffer(bufinfo);
+		if (!context.queued_bitstream)
+			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+
+		bufinfo.domain = BufferDomain::Device;
+		if (!context.queued_bitstream_gpu || context.queued_bitstream_gpu->get_create_info().size < bufinfo.size)
+			context.queued_bitstream_gpu = device->create_buffer(bufinfo);
+		if (!context.queued_bitstream_gpu)
+			return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+	}
+
+	device->next_frame_context();
+	for (size_t i = 0; i < stream_count; i++)
+		pyrowave_device_wait_semaphore(device, pyro_device->queue_type, streams[i].acquire, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+	auto cmd = pyro_device->cmd
+		? device->request_borrowed_command_buffer(pyro_device->cmd)
+		: device->request_command_buffer(pyro_device->queue_type);
+
+	for (size_t i = 0; i < stream_count; i++)
+	{
+		if (streams[i].acquire)
+		{
+			for (size_t j = 0; j < streams[i].acquire->num_images; j++)
+			{
+				cmd->acquire_image_barrier(*streams[i].acquire->images[j].image->img,
+				                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+				                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				                           VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+				                           streams[i].acquire->images[j].queue_family_index);
+			}
+		}
+	}
+
+	ViewBuffers plain_views[4] = {};
+	for (size_t i = 0; i < stream_count; i++)
+	{
+		plain_views[i] = views[i];
+		auto encoder = streams[i].encoder;
+		auto &context = encoder->contexts[encoder->context];
+		bitstream_buffers[i].meta.buffer = context.queued_meta_gpu.get();
+		bitstream_buffers[i].meta.size = context.queued_meta_gpu->get_create_info().size;
+		bitstream_buffers[i].bitstream.buffer = context.queued_bitstream_gpu.get();
+		bitstream_buffers[i].bitstream.size = context.queued_bitstream_gpu->get_create_info().size;
+		bitstream_buffers[i].target_size = stream_count > 1 ? 0 : std::min(size_t(aligned_total), max_sizes[0]);
+	}
+
+	if (!Encoder::encode_batch(*cmd, raw_encoders, plain_views, bitstream_buffers, max_sizes, bucket_biases,
+	                           stream_count, size_t(aligned_total), joint_program))
+	{
+		device->submit_discard(cmd);
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+	}
+
+	for (size_t i = 0; i < stream_count; i++)
+	{
+		if (streams[i].release)
+		{
+			for (size_t j = 0; j < streams[i].release->num_images; j++)
+			{
+				cmd->release_image_barrier(*streams[i].release->images[j].image->img,
+				                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+				                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				                           VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+				                           streams[i].release->images[j].queue_family_index);
+			}
+		}
+	}
+
+	for (size_t i = 0; i < stream_count; i++)
+	{
+		auto encoder = streams[i].encoder;
+		auto &context = encoder->contexts[encoder->context];
+		cmd->copy_buffer(*context.queued_meta, 0, *context.queued_meta_gpu, 0, meta_sizes[i]);
+		cmd->copy_buffer(*context.queued_bitstream, 0, *context.queued_bitstream_gpu, 0,
+		                 max_sizes[i] + meta_sizes[i]);
+		context.queued_fence.reset();
+	}
+
+	cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+	             VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+
+	if (pyro_device->cmd)
+	{
+		device->submit_discard(cmd);
+		device->submit_external(pyro_device->queue_type);
+	}
+	else
+	{
+		Fence batch_fence;
+		VkResult submit_res = pyrowave_submit_cmd(device, cmd, &batch_fence);
+		if (batch_fence)
+		{
+			for (size_t i = 0; i < stream_count; i++)
+				streams[i].encoder->contexts[streams[i].encoder->context].queued_fence = batch_fence;
+		}
+		if (submit_res != VK_SUCCESS)
+			return pyrowave_result_from_vk(submit_res);
+	}
+
+	for (size_t i = 0; i < stream_count; i++)
+		pyrowave_device_signal_semaphore(device, pyro_device->queue_type, streams[i].release);
+
+	return PYROWAVE_SUCCESS;
 }
 
 pyrowave_result

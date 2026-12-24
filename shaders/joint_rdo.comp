@@ -1,0 +1,193 @@
+#version 450
+// SPDX-License-Identifier: MIT
+
+// Solves joint multi-stream PyroWave rate-distortion allocation on the GPU.
+// Mirrors PyroWave::solve_joint_rdo() in pyrowave_joint_rdo.cpp bit-for-bit.
+//
+// Reads each active stream's post-finalize consumed_payload and 128 cumulative
+// bucket savings totals, finds the single global bucket threshold hitting
+// total_target_words under per-stream priority biases (bucket_bias) and
+// per-stream word caps (max_words), and writes each stream's required word
+// savings back into its consumed_payload slot so resolve_rate_control.comp
+// (dispatched with target_payload_size = 0) executes the joint decision
+// directly on the GPU with zero CPU readback stall.
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+const int NUM_BUCKETS = 128;
+const int SUBDIVISIONS = 16;
+const int MAX_BUCKET_BIAS = 24;
+
+layout(std430, set = 0, binding = 0) buffer Buckets0 {
+    uint count;
+    uint consumed_payload;
+    layout(offset = 64) uint total_savings_per_bucket[NUM_BUCKETS * SUBDIVISIONS];
+} b0;
+
+layout(std430, set = 0, binding = 1) buffer Buckets1 {
+    uint count;
+    uint consumed_payload;
+    layout(offset = 64) uint total_savings_per_bucket[NUM_BUCKETS * SUBDIVISIONS];
+} b1;
+
+layout(std430, set = 0, binding = 2) buffer Buckets2 {
+    uint count;
+    uint consumed_payload;
+    layout(offset = 64) uint total_savings_per_bucket[NUM_BUCKETS * SUBDIVISIONS];
+} b2;
+
+layout(std430, set = 0, binding = 3) buffer Buckets3 {
+    uint count;
+    uint consumed_payload;
+    layout(offset = 64) uint total_savings_per_bucket[NUM_BUCKETS * SUBDIVISIONS];
+} b3;
+
+layout(push_constant) uniform Registers {
+    uvec4 max_words;
+    ivec4 bucket_bias;
+    uint stream_count;
+    uint total_target_words;
+} reg;
+
+uint read_consumed(uint s) {
+    if (s == 0u) return b0.consumed_payload;
+    if (s == 1u) return b1.consumed_payload;
+    if (s == 2u) return b2.consumed_payload;
+    return b3.consumed_payload;
+}
+
+uint read_bucket_end(uint s, int bucket) {
+    int idx = bucket * SUBDIVISIONS + (SUBDIVISIONS - 1);
+    if (s == 0u) return b0.total_savings_per_bucket[idx];
+    if (s == 1u) return b1.total_savings_per_bucket[idx];
+    if (s == 2u) return b2.total_savings_per_bucket[idx];
+    return b3.total_savings_per_bucket[idx];
+}
+
+void write_consumed(uint s, uint value) {
+    if (s == 0u) b0.consumed_payload = value;
+    else if (s == 1u) b1.consumed_payload = value;
+    else if (s == 2u) b2.consumed_payload = value;
+    else b3.consumed_payload = value;
+}
+
+// Exact floor((a * b) / d) for 0 <= a <= d and d > 0 without 64-bit shader extensions.
+uint mul_div_u32(uint a, uint b, uint d) {
+    if (d == 0u || a == 0u || b == 0u) return 0u;
+    if (a >= d) return b;
+    uint hi, lo;
+    umulExtended(a, b, hi, lo);
+    uint q = 0u;
+    uint r = hi;
+    for (int i = 31; i >= 0; --i) {
+        uint carry = r >> 31u;
+        r = (r << 1u) | ((lo >> uint(i)) & 1u);
+        if (carry != 0u || r >= d) {
+            r -= d;
+            q |= (1u << uint(i));
+        }
+    }
+    return q;
+}
+
+uint consumed[4];
+uint max_save[4];
+uint min_save[4];
+int bias[4];
+
+uint eff_save(uint s, int global_bucket) {
+    int idx = global_bucket - bias[s];
+    uint cum = 0u;
+    if (idx >= NUM_BUCKETS) {
+        cum = max_save[s];
+    } else if (idx >= 0) {
+        cum = min(read_bucket_end(s, idx), max_save[s]);
+    }
+    return max(cum, min_save[s]);
+}
+
+void main() {
+    uint count = min(reg.stream_count, 4u);
+    if (count == 0u) return;
+
+    uint total_consumed = 0u;
+    uint total_min_save = 0u;
+    uint total_max_save = 0u;
+    int max_bias = 0;
+
+    for (uint i = 0u; i < count; ++i) {
+        consumed[i] = read_consumed(i);
+        max_save[i] = min(read_bucket_end(i, NUM_BUCKETS - 1), consumed[i]);
+        uint cap = reg.max_words[i];
+        min_save[i] = consumed[i] > cap ? min(consumed[i] - cap, max_save[i]) : 0u;
+        bias[i] = clamp(reg.bucket_bias[i], 0, MAX_BUCKET_BIAS);
+        max_bias = max(max_bias, bias[i]);
+        total_consumed += consumed[i];
+        total_min_save += min_save[i];
+        total_max_save += max_save[i];
+    }
+
+    if (total_consumed <= reg.total_target_words) {
+        for (uint i = 0u; i < count; ++i) write_consumed(i, min_save[i]);
+        return;
+    }
+
+    uint need = total_consumed - reg.total_target_words;
+    if (need <= total_min_save) {
+        for (uint i = 0u; i < count; ++i) write_consumed(i, min_save[i]);
+        return;
+    }
+    if (total_max_save <= need) {
+        for (uint i = 0u; i < count; ++i) write_consumed(i, max_save[i]);
+        return;
+    }
+
+    int lo = 0;
+    int hi = (NUM_BUCKETS - 1) + max_bias;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        uint sum = 0u;
+        for (uint i = 0u; i < count; ++i) sum += eff_save(i, mid);
+        if (sum >= need) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+
+    int b_star = lo;
+    uint base_save[4];
+    uint delta[4];
+    uint sum_base = 0u;
+    uint sum_delta = 0u;
+    for (uint i = 0u; i < count; ++i) {
+        base_save[i] = eff_save(i, b_star - 1);
+        uint high = eff_save(i, b_star);
+        delta[i] = high > base_save[i] ? (high - base_save[i]) : 0u;
+        sum_base += base_save[i];
+        sum_delta += delta[i];
+    }
+
+    uint rem = need > sum_base ? (need - sum_base) : 0u;
+    uint extra[4];
+    uint used = 0u;
+    for (uint i = 0u; i < count; ++i) extra[i] = 0u;
+
+    if (rem > 0u && sum_delta > 0u) {
+        for (uint i = 0u; i < count; ++i) {
+            extra[i] = delta[i] > 0u ? mul_div_u32(rem, delta[i], sum_delta) : 0u;
+            used += extra[i];
+        }
+        uint leftover = rem > used ? (rem - used) : 0u;
+        for (uint i = 0u; i < count && leftover > 0u; ++i) {
+            if (extra[i] < delta[i]) {
+                extra[i] += 1u;
+                leftover -= 1u;
+            }
+        }
+    }
+
+    for (uint i = 0u; i < count; ++i) {
+        write_consumed(i, min(base_save[i] + extra[i], max_save[i]));
+    }
+}

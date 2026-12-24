@@ -489,6 +489,29 @@ pyrowave_encoder_encode_gpu(pyrowave_encoder encoder,
                             const pyrowave_gpu_buffers *buffers,
                             const pyrowave_rate_control *rate_control);
 
+typedef struct pyrowave_batch_encode_stream
+{
+	pyrowave_encoder encoder;
+	const pyrowave_gpu_sync_operation *acquire;
+	const pyrowave_gpu_sync_operation *release;
+	const pyrowave_gpu_buffers *buffers;
+	size_t max_bitstream_size;
+	int bucket_bias;
+} pyrowave_batch_encode_stream;
+
+// Encodes 1..4 distinct streams on one shared device in a single stage-interleaved Vulkan command buffer.
+// When stream_count > 1, dispatches the joint-RDO compute shader across all streams' post-analyze bucket
+// buffers against total_bitstream_size before resolving and packing each stream.
+// Pass joint_rdo_spirv = NULL and joint_rdo_spirv_bytes = 0 to use the built-in joint-RDO shader,
+// or supply custom SPIR-V words and byte size to override it.
+PYROWAVE_PUBLIC_API pyrowave_result
+pyrowave_encoder_encode_gpu_batch(pyrowave_device device,
+                                  const pyrowave_batch_encode_stream *streams,
+                                  size_t stream_count,
+                                  size_t total_bitstream_size,
+                                  const uint32_t *joint_rdo_spirv,
+                                  size_t joint_rdo_spirv_bytes);
+
 #define PYROWAVE_GPU_TIMEOUT_NS 1000000000ULL
 
 // Waits once per distinct GPU fence; zero timeout polls retired encoders. Clears fences on PYROWAVE_SUCCESS and
