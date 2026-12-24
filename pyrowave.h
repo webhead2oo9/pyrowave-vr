@@ -470,6 +470,32 @@ pyrowave_encoder_set_ycbcr_scaling_factor(pyrowave_encoder encoder, float factor
 PYROWAVE_PUBLIC_API void
 pyrowave_encoder_set_csf_params(pyrowave_encoder encoder, float cpd_nyquist, float chroma_cpd_scale);
 
+typedef struct pyrowave_skip_box_8x8
+{
+	int32_t min_x;
+	int32_t min_y;
+	int32_t max_x;
+	int32_t max_y;
+} pyrowave_skip_box_8x8;
+
+// Computes the tightest zero-leakage 8x8 band-block skip box [min_x, max_x) x [min_y, max_y) for decomposition
+// `level` (0..2) whose CDF 9/7 inverse-synthesis support lies strictly inside the occluded pixel rectangle
+// [pixel_min_x, pixel_max_x) x [pixel_min_y, pixel_max_y). Conservative for both 4:4:4 and 4:2:0 chroma planes.
+// Writes an empty box (0, 0, 0, 0) for levels >= 3 or rectangles narrower than the synthesis support apron.
+PYROWAVE_PUBLIC_API void
+pyrowave_compute_skip_box_8x8(uint32_t pixel_min_x, uint32_t pixel_min_y,
+                              uint32_t pixel_max_x, uint32_t pixel_max_y,
+                              int level, pyrowave_skip_box_8x8 *out_box);
+
+// Sets per-level 8x8 band-block skip rectangles [min_x, max_x) x [min_y, max_y) for wavelet quantization so
+// high-frequency blocks inside an occluded VR region (e.g. periphery hidden behind a foveated inset) emit zero words
+// and let rate control / joint RDO reallocate those bits to visible regions. Pass NULL / 0 to disable skipping;
+// levels >= count and the coarsest LL level (DecompositionLevels - 1) are always kept unskipped.
+PYROWAVE_PUBLIC_API void
+pyrowave_encoder_set_skip_boxes(pyrowave_encoder encoder,
+                                const pyrowave_skip_box_8x8 *boxes,
+                                size_t count);
+
 // Synchronous encode API. For low-latency use cases, overlapping frames in encode is meaningless
 // due to latency and the encoder is so fast anyway. This function will not block, but subsequent functions will.
 // Calling an encode operation with synchronous API clobbers any previous encoded frame.

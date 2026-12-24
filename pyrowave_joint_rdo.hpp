@@ -70,4 +70,23 @@ std::array<uint32_t, JointRdoMaxStreams> solve_joint_rdo(
 		uint32_t total_target_words,
 		const std::array<uint32_t, JointRdoMaxStreams> &max_words,
 		const std::array<int32_t, JointRdoMaxStreams> &bucket_bias);
+
+// Maximum decomposition level skipped by compute_skip_box_8x8 (levels 0..2; coarse levels 3 and 4 / LL stay intact).
+static constexpr int SkipBoxMaxLevels = 3;
+
+struct SkipBlockBox8x8
+{
+	int32_t min_x = 0;
+	int32_t min_y = 0;
+	int32_t max_x = 0;
+	int32_t max_y = 0;
+
+	bool empty() const { return min_x >= max_x || min_y >= max_y; }
+};
+
+// Converts an occluded pixel rectangle [pixel_min_x, pixel_max_x) x [pixel_min_y, pixel_max_y) into the tightest
+// 8x8 band-block skip box at `level` whose CDF 9/7 inverse-synthesis footprint stays strictly inside the rectangle.
+SkipBlockBox8x8 compute_skip_box_8x8(uint32_t pixel_min_x, uint32_t pixel_min_y,
+                                     uint32_t pixel_max_x, uint32_t pixel_max_y,
+                                     int level);
 }

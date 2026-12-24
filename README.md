@@ -7,7 +7,9 @@
 > - Coarse LL base-band `q = 0` RDO lock to eliminate OLED dark-floor / foveation seam shifts
 > - Multi-stream shared-device hardening, barrier fix, bounded waits, and optional Granite `VK_ERROR_DEVICE_LOST` unwind (`patches/granite_submit_result.patch`)
 > - Stage-interleaved 1–4 stream batching with GPU Joint RDO (`pyrowave_encoder_encode_gpu_batch`, `shaders/joint_rdo.comp`)
-> - Branchless SWAR Metal coded-block validation, zero-copy parallel pre-parsing (`pyrowave_frame_parser_*`), and single-encoder batched Metal GPU decode (`pyrowave_decoder_decode_gpu_batch`)
+> - Zero-leakage spatial RDO skip-box quantization (`pyrowave_encoder_set_skip_boxes`, `pyrowave_compute_skip_box_8x8`, `shaders/wavelet_quant_skip.comp`) to stop spending bits on occluded foveated periphery interiors
+> - Bounded GPU-to-host staging bitstream copies sized to the active frame budget (`pyrowave_encoder_get_mapped_raw_bitstream`)
+> - Branchless SWAR Metal coded-block validation, zero-copy parallel pre-parsing (`pyrowave_frame_parser_*`), single-encoder batched Metal GPU decode (`pyrowave_decoder_decode_gpu_batch`), and split FP16/FP32 coarse wavelet pyramid (`WaveletFP16Levels`) matching Vulkan
 >
 > See **[VR_ENHANCEMENTS.md](VR_ENHANCEMENTS.md)** for API details, VR tuning parameters, benchmarks, and build/test commands.
 

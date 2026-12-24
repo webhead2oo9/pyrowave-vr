@@ -104,9 +104,10 @@ pyrowave_device_is_supported(pyrowave_mtl_device mtl_device);
 // comparatively expensive; create one and share it across decoders.
 //
 // The PYROWAVE_PRECISION environment variable selects the wavelet precision, as
-// on the Vulkan side: 2 is FP32, 1 (the default) keeps FP32 lifting math but
-// stores the wavelet pyramid as FP16, and 0 is FP16 throughout. 1 is both the
-// fastest and within 1 LSB of the FP32 result; 0 is slower than 1 and less
+// on the Vulkan side: 2 is FP32, 1 (the default) uses FP16 storage on fine
+// levels (0..1) and FP32 storage + FP32 threadgroup DWT/iDWT on coarse levels
+// (2..4) with FP32 lifting math throughout, and 0 is FP16 throughout. 1 is both
+// the fastest and closely tracks the FP32 result; 0 is slower than 1 and less
 // accurate, so it exists mainly for comparison.
 PYROWAVE_PUBLIC_API pyrowave_result
 pyrowave_device_create(const pyrowave_device_create_info *info, pyrowave_device *device);

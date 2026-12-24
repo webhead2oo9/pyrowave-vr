@@ -14,6 +14,8 @@ Everything remains bitstream-compatible with upstream PyroWave: streams encoded 
 4. **Stage-Interleaved Multi-Stream Batching & GPU Joint RDO (`pyrowave_encoder_encode_gpu_batch`)** — encodes 1–4 streams in a single stage-interleaved Vulkan command buffer and solves joint rate-distortion allocation across all streams on the GPU (`shaders/joint_rdo.comp`) with zero CPU readback stall.
 5. **Metal Branchless SWAR Coded-Block Validator & Hardening** — validates every coded block's headers, magnitude bitplanes, and sign bytes before GPU dequant using a branch-free little-endian SWAR loop (`-O3`), unaligned-safe `memcpy` reads, duplicate `payload_words < 2` rejection, and device log routing.
 6. **Metal Zero-Copy Standalone Frame Parser & Batched Single-Encoder Decode** — lock-free `pyrowave_frame_parser_*` for parallel per-stream CPU pre-parsing off the GPU thread, plus `pyrowave_decoder_decode_gpu_batch()` sharing a single concurrent `MTLComputeCommandEncoder` across all streams.
+7. **Metal FP32 Low-Frequency Wavelet Pyramid Split (`WaveletFP16Levels = 2`)** — splits `precision == 1` (`DefaultPrecision`) into `R16Float` on fine levels `0..1` and `R32Float` + FP32 threadgroup DWT/iDWT on coarse levels `2..4`, matching Vulkan's precision split while cutting peak 16-bit reconstruction error vs FP32 by nearly half and speeding up Apple Silicon decode.
+8. **Spatial RDO Skip-Box Quantization (`pyrowave_encoder_set_skip_boxes`) & Bounded Staging Readbacks** — skips 8×8 high-frequency wavelet blocks strictly inside occluded VR regions (e.g., periphery hidden behind a foveated inset) with zero CDF 9/7 synthesis leakage into visible pixels, letting joint RDO redistribute freed bytes to visible periphery and fovea blocks; bounds GPU→host staging copies to the active frame budget + metadata.
 
 ---
 
@@ -78,6 +80,7 @@ Under extreme mixed-detail scenes (e.g., high-frequency foliage or noise in one 
 - **Deferred image destruction**: `pyrowave_image_destroy()` no longer pumps `next_frame_context()` on every texture teardown; `pyrowave_encoder_destroy()` and `pyrowave_decoder_destroy()` retire all frame contexts in one pass.
 - **Release barrier access mask fix**: `pyrowave_encoder_encode_gpu_inner()` releases read-only input images with `VK_ACCESS_2_SHADER_SAMPLED_READ_BIT` instead of `VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT`.
 - **8-byte SOF budget validation**: rejects target sizes below the mandatory 8-byte `BitstreamSequenceHeader`.
+- **Bounded GPU staging copies**: both `pyrowave_encoder_encode_gpu()` and `pyrowave_encoder_encode_gpu_batch()` copy only `target_bitstream_size + meta_size` (rather than the full high-water buffer capacity) into the cached host staging buffer, and `pyrowave_encoder_get_mapped_raw_bitstream()` returns that bounded copied byte count so dynamic bitrate drops stop copying stale trailing bytes.
 - **Bounded GPU waits**: adds `PYROWAVE_ERROR_DEVICE_LOST = -9`, `PYROWAVE_GPU_TIMEOUT_NS`, and `pyrowave_encoder_wait_gpu_batch()`, deduplicating shared fences across batched streams and routing all packet/readback waits through bounded timeouts.
 - **Optional Granite submit-result patch (`patches/granite_submit_result.patch`)**: `pyrowave-vr` builds out of the box against stock upstream Granite (`53090429` from `checkout_granite.sh`). To propagate `VK_ERROR_DEVICE_LOST` cleanly from `vkQueueSubmit2` and `vkWaitForFences`/`vkWaitSemaphores` without corrupting Granite timelines or query pools:
 
@@ -163,6 +166,64 @@ When decoding 4 foveated VR streams at 90–100 Hz on Apple Silicon (M-series Ma
 
 ---
 
+## 7. Metal FP32 Low-Frequency Wavelet Pyramid Split
+
+Upstream Metal's default `precision == 1` stored all 5 decomposition levels in a single `MTLPixelFormatR16Float` texture array and ran FP16-storage threadgroup DWT/iDWT on every level, whereas the Vulkan backend already split coarse levels `>= WaveletFP16Levels` (`2`) into `R32Float` to protect DC/LL precision.
+
+- `WaveletPyramid` (`metal/pyrowave_common.hpp`, `metal/pyrowave_common.mm`) now allocates fine levels `0..1` in `R16Float` (`texture`) and coarse levels `2..4` in `R32Float` (`low_res_texture`), matching Vulkan's `WaveletFP16Levels = 2`.
+- Coarse levels `>= WaveletFP16Levels` dispatch FP32-threadgroup `idwt_low_res_pipeline` (decode) and `dwt_low_res_pipeline` (encode) compiled from `idwt_msl_source` / `dwt_msl_source` (`DCShift = false`).
+- **Measured on Apple M5 (`PyroWaveMetal` + `pyrowave-metal-vr-test`):**
+  - Peak 16-bit error vs full FP32 (`precision == 2`) dropped **`64 → 34` (−47%)** on an RTX 4090 `4:2:0` bitstream and **`51 → 36` (−29%)** on a synthetic near-black LL scene.
+  - 4-stream GPU decode dropped from **`1.335 ms` p50** (upstream all-`R16Float`) to **`1.078 ms` p50** (vs `1.893 ms` full FP32).
+
+---
+
+## 8. Spatial RDO Skip-Box Quantization for Occluded VR Regions
+
+In foveated stereo VR, the opaque center of each eye's foveated inset completely occludes a large interior rectangle of the lower-resolution periphery stream. Quantizing high-frequency detail inside that hidden rectangle wastes periphery bits that joint RDO can otherwise spend on visible periphery edges and foveated insets.
+
+### API
+
+```c
+typedef struct pyrowave_skip_box_8x8
+{
+    int32_t min_x;
+    int32_t min_y;
+    int32_t max_x;
+    int32_t max_y;
+} pyrowave_skip_box_8x8;
+
+// Computes the tightest zero-leakage 8x8 band-block skip box at decomposition `level` (0..2)
+// whose CDF 9/7 inverse-synthesis footprint stays strictly inside [pixel_min_x, pixel_max_x)
+// x [pixel_min_y, pixel_max_y). Conservative for both 4:4:4 and 4:2:0 chroma.
+void pyrowave_compute_skip_box_8x8(uint32_t pixel_min_x, uint32_t pixel_min_y,
+                                   uint32_t pixel_max_x, uint32_t pixel_max_y,
+                                   int level, pyrowave_skip_box_8x8 *out_box);
+
+// Sets per-level 8x8 band-block skip rectangles on `encoder`. Pass NULL / 0 to disable.
+// Coarser levels (including the LL base band) are never skipped.
+void pyrowave_encoder_set_skip_boxes(pyrowave_encoder encoder,
+                                     const pyrowave_skip_box_8x8 *boxes,
+                                     size_t count);
+```
+
+### How It Works
+
+- `pyrowave_compute_skip_box_8x8()` (and C++ `PyroWave::compute_skip_box_8x8()`) insets the caller's occluded pixel rectangle by the exact CDF 9/7 inverse-synthesis support apron (`apron_lo = (3 << (level + 1)) - 3`, `apron_hi = (3 << (level + 1)) - 2`) across `span = 16 << level` pixels per 8×8 band block on levels `0..2`.
+- When any stream has an active skip box, `Encoder` automatically compiles and binds the embedded `shaders/wavelet_quant_skip.comp` (`shaders/wavelet_quant_skip_spv.hpp`, regenerated with `python3 shaders/compile_wavelet_quant_skip.py`), emitting empty 0-word metadata/stats for blocks inside `skip_box_8x8` without sampling texture memory. Streams without skip boxes continue using the stock `wavelet_quant` shader with zero overhead.
+- Coarser levels (`>= 3`, including the LL base band) stay unskipped so dark floors and low-frequency continuity remain intact. Note: disable skipping on frames that may be reprojected/warped behind the inset (e.g., optical-flow frame generation on the headset).
+
+### Measured Impact (RTX 4090)
+
+| Check | Baseline | With Spatial Skip-Box | Delta |
+|---|---|---|---|
+| Zero-leakage 4:2:0 periphery `1248×1008` (32 bpp) | `1,085,952 B` | **`988,320 B` (`maxOutsideY = 0`, `maxOutsideC = 0`)** | **−9.0% bytes**, exact zero leakage |
+| Zero-leakage 4:4:4 periphery `1008×816` (32 bpp) | `1,023,596 B` | **`940,488 B` (`maxOutsideY = 0`, `maxOutsideC = 0`)** | **−8.1% bytes**, exact zero leakage |
+| 4-stream 30 px/° joint RDO (`1,214,208 B` cap) — visible periphery | `25.73 / 25.67 dB` | **`26.16 / 26.12 dB`** | **+0.43 / +0.45 dB** |
+| 4-stream 30 px/° joint RDO (`1,214,208 B` cap) — 4:4:4 fovea insets | `31.93 / 31.93 dB` | **`32.13 / 32.13 dB`** (+9.5 KB/inset) | **+0.20 dB** on both insets |
+
+---
+
 ## Building & Testing
 
 ### Vulkan / C++ Encoder & Decoder
@@ -175,10 +236,11 @@ cmake --build build -j
 ./build/pyrowave-joint-rdo-test
 ```
 
-Regenerate and verify the embedded joint-RDO SPIR-V header (requires `glslangValidator`, `spirv-opt`, `spirv-val`):
+Regenerate and verify the embedded SPIR-V headers (requires `glslangValidator`, `spirv-opt`, `spirv-val`):
 
 ```bash
 python3 shaders/compile_joint_rdo.py --check
+python3 shaders/compile_wavelet_quant_skip.py --check
 ```
 
 ### Apple Silicon Metal Library & Tests (macOS)

@@ -513,6 +513,151 @@ void test_batched_gpu_decode(id<MTLDevice> mtl, pyrowave_device device)
 	for (int i = 0; i < 3; i++)
 		pyrowave_decoder_destroy(decoders[i]);
 }
+
+void test_fp32_low_res_pyramid_precision(id<MTLDevice> mtl)
+{
+	auto create_device_with_precision = [&](const char *precision_str) -> pyrowave_device {
+		if (precision_str)
+			setenv("PYROWAVE_PRECISION", precision_str, 1);
+		else
+			unsetenv("PYROWAVE_PRECISION");
+		pyrowave_device_create_info info = {};
+		info.mtl_device = (__bridge void *)mtl;
+		pyrowave_device dev = nullptr;
+		EXPECT(pyrowave_device_create(&info, &dev) == PYROWAVE_SUCCESS && dev != nullptr,
+		       "create Metal PyroWave device for precision test");
+		return dev;
+	};
+
+	const char *saved_env = getenv("PYROWAVE_PRECISION");
+	std::string saved_precision = saved_env ? std::string(saved_env) : std::string();
+	const bool had_env = saved_env != nullptr;
+
+	pyrowave_device dev_p2 = create_device_with_precision("2");
+	pyrowave_device dev_p1 = create_device_with_precision("1");
+	pyrowave_device dev_p0 = create_device_with_precision("0");
+
+	if (had_env)
+		setenv("PYROWAVE_PRECISION", saved_precision.c_str(), 1);
+	else
+		unsetenv("PYROWAVE_PRECISION");
+
+	if (!dev_p2 || !dev_p1 || !dev_p0)
+	{
+		if (dev_p0) pyrowave_device_destroy(dev_p0);
+		if (dev_p1) pyrowave_device_destroy(dev_p1);
+		if (dev_p2) pyrowave_device_destroy(dev_p2);
+		return;
+	}
+
+	// Encode on precision 2 (FP32 reference), then compare decoded outputs across precision 2, 1, and 0.
+	const int w = 256, h = 256;
+	const auto bs_detail = encode_synthetic_frame(dev_p2, w, h, PYROWAVE_CHROMA_SUBSAMPLING_420, 16384, 7);
+	EXPECT(!bs_detail.empty(), "encode detail frame for precision comparison");
+
+	// Also encode a near-black frame with subtle dark gradients where coarse LL FP16 rounding shows up.
+	pyrowave_encoder dark_enc = nullptr;
+	pyrowave_encoder_create_info eci = {};
+	eci.device = dev_p1;
+	eci.width = w;
+	eci.height = h;
+	eci.chroma = PYROWAVE_CHROMA_SUBSAMPLING_420;
+	EXPECT(pyrowave_encoder_create(&eci, &dark_enc) == PYROWAVE_SUCCESS && dark_enc != nullptr,
+	       "create precision-1 Metal encoder");
+	std::vector<uint8_t> dark_y(size_t(w) * size_t(h));
+	std::vector<uint8_t> dark_c(size_t(w / 2) * size_t(h / 2), 128);
+	for (int y = 0; y < h; y++)
+		for (int x = 0; x < w; x++)
+			dark_y[size_t(y) * size_t(w) + size_t(x)] = uint8_t((x / 32 + y / 32) % 6);
+	pyrowave_cpu_buffer dark_cpu = {};
+	dark_cpu.data[0] = dark_y.data();
+	dark_cpu.data[1] = dark_c.data();
+	dark_cpu.data[2] = dark_c.data();
+	dark_cpu.row_stride_in_bytes[0] = size_t(w);
+	dark_cpu.row_stride_in_bytes[1] = size_t(w / 2);
+	dark_cpu.row_stride_in_bytes[2] = size_t(w / 2);
+	dark_cpu.plane_size_in_bytes[0] = dark_y.size();
+	dark_cpu.plane_size_in_bytes[1] = dark_c.size();
+	dark_cpu.plane_size_in_bytes[2] = dark_c.size();
+	dark_cpu.width = w;
+	dark_cpu.height = h;
+	dark_cpu.format = PYROWAVE_CPU_BUFFER_FORMAT_YUV420P;
+	pyrowave_rate_control rc = {};
+	rc.maximum_bitstream_size = 16384;
+	EXPECT(pyrowave_encoder_encode_cpu(dark_enc, &dark_cpu, &rc) == PYROWAVE_SUCCESS, "precision-1 Metal encode_cpu");
+	size_t dark_pkts = 0;
+	EXPECT(pyrowave_encoder_compute_num_packets(dark_enc, 32768, &dark_pkts) == PYROWAVE_SUCCESS,
+	       "dark compute_num_packets");
+	std::vector<pyrowave_packet> pkts(dark_pkts ? dark_pkts : 1);
+	std::vector<uint8_t> bs_dark(32768);
+	size_t out_pkts = 0;
+	EXPECT(pyrowave_encoder_packetize(dark_enc, pkts.data(), 32768, &out_pkts, bs_dark.data(), bs_dark.size()) ==
+	       PYROWAVE_SUCCESS, "dark packetize");
+	size_t dark_size = 0;
+	for (size_t i = 0; i < out_pkts; i++)
+		dark_size = std::max(dark_size, pkts[i].offset + pkts[i].size);
+	bs_dark.resize(dark_size);
+	pyrowave_encoder_destroy(dark_enc);
+
+	id<MTLCommandQueue> queue = [mtl newCommandQueue];
+	auto decode_with = [&](pyrowave_device dev, const std::vector<uint8_t> &bs) -> std::vector<uint16_t> {
+		pyrowave_decoder_create_info dci = {};
+		dci.device = dev;
+		dci.width = w;
+		dci.height = h;
+		dci.chroma = PYROWAVE_CHROMA_SUBSAMPLING_420;
+		pyrowave_decoder dec = nullptr;
+		EXPECT(pyrowave_decoder_create(&dci, &dec) == PYROWAVE_SUCCESS && dec != nullptr, "create precision decoder");
+		id<MTLTexture> planes[3] = {
+			make_r16_plane(mtl, w, h),
+			make_r16_plane(mtl, w / 2, h / 2),
+			make_r16_plane(mtl, w / 2, h / 2),
+		};
+		EXPECT(pyrowave_decoder_push_packet(dec, bs.data(), bs.size()) == PYROWAVE_SUCCESS, "push precision packet");
+		EXPECT(pyrowave_decoder_decode_is_ready(dec, false), "precision decode_is_ready");
+		id<MTLCommandBuffer> cmd = [queue commandBuffer];
+		pyrowave_gpu_buffers bufs = {};
+		for (int p = 0; p < 3; p++)
+			bufs.planes[p] = (__bridge void *)planes[p];
+		EXPECT(pyrowave_decoder_decode_gpu_buffer(dec, (__bridge void *)cmd, &bufs) == PYROWAVE_SUCCESS,
+		       "precision decode_gpu_buffer");
+		[cmd commit];
+		[cmd waitUntilCompleted];
+		EXPECT(cmd.status == MTLCommandBufferStatusCompleted, "precision command buffer completed");
+		auto y_out = read_r16_plane(planes[0]);
+		pyrowave_decoder_destroy(dec);
+		return y_out;
+	};
+
+	auto max_abs_diff = [](const std::vector<uint16_t> &a, const std::vector<uint16_t> &b) -> int {
+		int m = 0;
+		for (size_t i = 0; i < a.size() && i < b.size(); i++)
+		{
+			int d = abs(int(a[i]) - int(b[i]));
+			if (d > m) m = d;
+		}
+		return m;
+	};
+
+	const auto detail_p2 = decode_with(dev_p2, bs_detail);
+	const auto detail_p1 = decode_with(dev_p1, bs_detail);
+	const auto detail_p0 = decode_with(dev_p0, bs_detail);
+	const int detail_diff_p1 = max_abs_diff(detail_p1, detail_p2);
+	const int detail_diff_p0 = max_abs_diff(detail_p0, detail_p2);
+	printf("metal_vr_test: detail max16 diff vs FP32: p1=%d p0=%d\n", detail_diff_p1, detail_diff_p0);
+	EXPECT(detail_diff_p1 <= 64, "precision 1 split FP32 pyramid closely tracks FP32 on detail frame");
+	EXPECT(detail_diff_p0 < 1024, "precision 0 smoke decode stays bounded");
+
+	const auto dark_p2 = decode_with(dev_p2, bs_dark);
+	const auto dark_p1 = decode_with(dev_p1, bs_dark);
+	const int dark_diff_p1 = max_abs_diff(dark_p1, dark_p2);
+	printf("metal_vr_test: near-black max16 diff vs FP32: p1=%d\n", dark_diff_p1);
+	EXPECT(dark_diff_p1 <= 64, "precision 1 split FP32 pyramid closely tracks FP32 on near-black frame");
+
+	pyrowave_device_destroy(dev_p0);
+	pyrowave_device_destroy(dev_p1);
+	pyrowave_device_destroy(dev_p2);
+}
 }
 
 int main()
@@ -541,6 +686,8 @@ int main()
 		test_batched_gpu_decode(mtl, device);
 
 		pyrowave_device_destroy(device);
+
+		test_fp32_low_res_pyramid_precision(mtl);
 
 		if (g_failures != 0)
 		{

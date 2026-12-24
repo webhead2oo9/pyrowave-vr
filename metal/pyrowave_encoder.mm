@@ -314,6 +314,15 @@ bool ensure_encode_pipelines(pyrowave_device device)
 		}
 	}
 
+	if (device->precision == 1)
+	{
+		if (auto *low_res_library = compile_library(device, dwt_msl_source, "dwt (precision 2, low-res)"))
+		{
+			device->dwt_low_res_pipeline = create_pipeline_bool_constant(
+					device, low_res_library, "pyrowave_dwt", DwtThreadgroupSize, 0, false);
+		}
+	}
+
 	// SkipQuantScale is function constant 1 and wants its default of false, but Metal
 	// will not build a pipeline from an unspecialized function that declares any
 	// constants, so it has to be set explicitly.
@@ -367,6 +376,8 @@ bool ensure_encode_pipelines(pyrowave_device device)
 	for (auto *pipeline : required)
 		if (!pipeline)
 			return false;
+	if (device->precision == 1 && !device->dwt_low_res_pipeline)
+		return false;
 
 	if (device->resolve_pipeline.threadExecutionWidth != ResolveThreadgroupSize)
 	{
@@ -644,7 +655,11 @@ void dispatch_dwt(pyrowave_encoder encoder, id<MTLComputeCommandEncoder> enc,
 			push.inv_resolution[0] = 1.0f / float(push.resolution[0]);
 			push.inv_resolution[1] = 1.0f / float(push.resolution[1]);
 
-			[enc setComputePipelineState:encoder->device->dwt_pipeline[reads_input_plane ? 1 : 0]];
+			id<MTLComputePipelineState> pipeline =
+					(!reads_input_plane && output_level >= WaveletFP16Levels && encoder->device->dwt_low_res_pipeline) ?
+					encoder->device->dwt_low_res_pipeline :
+					encoder->device->dwt_pipeline[reads_input_plane ? 1 : 0];
+			[enc setComputePipelineState:pipeline];
 			[enc setBytes:&push length:sizeof(push) atIndex:0];
 			[enc setTexture:input atIndex:0];
 			[enc setTexture:wavelet.component_layer_views[component][output_level] atIndex:1];
