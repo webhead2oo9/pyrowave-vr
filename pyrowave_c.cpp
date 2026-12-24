@@ -888,6 +888,7 @@ struct pyrowave_encoder_opaque
 		BufferHandle queued_meta_gpu;
 		BufferHandle queued_bitstream;
 		BufferHandle queued_bitstream_gpu;
+		size_t queued_bitstream_copied_size = 0;
 		ImageHandle upload_images[3];
 		Semaphore upload_semaphore;
 	} contexts[PYROWAVE_MAX_FRAME_CONTEXTS];
@@ -1167,9 +1168,13 @@ pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
 	// NVIDIA really doesn't like it if we write bitstream to cached host.
 	// Performance issue since these memory types are mapped coherent on the GPU.
 	// A staging copy is just better. Could avoid it on iGPU, but iGPU isn't really supposed to be
-	// used as the encoder when streaming.
-	cmd->copy_buffer(*context.queued_meta, *context.queued_meta_gpu);
-	cmd->copy_buffer(*context.queued_bitstream, *context.queued_bitstream_gpu);
+	// used as the encoder when streaming. Bound the copy to the current frame's budget + metadata so a live
+	// budget drop does not keep copying a previous high-water buffer capacity.
+	const size_t meta_size = encoder->encoder.get_meta_required_size();
+	const size_t copied_bitstream_size = size_t(target_bitstream_size) + meta_size;
+	cmd->copy_buffer(*context.queued_meta, 0, *context.queued_meta_gpu, 0, meta_size);
+	cmd->copy_buffer(*context.queued_bitstream, 0, *context.queued_bitstream_gpu, 0, copied_bitstream_size);
+	context.queued_bitstream_copied_size = copied_bitstream_size;
 
 	cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
 				 VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
@@ -1418,9 +1423,10 @@ pyrowave_encoder_encode_gpu_batch(pyrowave_device pyro_device,
 	{
 		auto encoder = streams[i].encoder;
 		auto &context = encoder->contexts[encoder->context];
+		const size_t copied_bitstream_size = max_sizes[i] + meta_sizes[i];
 		cmd->copy_buffer(*context.queued_meta, 0, *context.queued_meta_gpu, 0, meta_sizes[i]);
-		cmd->copy_buffer(*context.queued_bitstream, 0, *context.queued_bitstream_gpu, 0,
-		                 max_sizes[i] + meta_sizes[i]);
+		cmd->copy_buffer(*context.queued_bitstream, 0, *context.queued_bitstream_gpu, 0, copied_bitstream_size);
+		context.queued_bitstream_copied_size = copied_bitstream_size;
 		context.queued_fence.reset();
 	}
 
@@ -1974,7 +1980,8 @@ pyrowave_encoder_get_mapped_raw_bitstream(
 
 	*mapped_bitstream = encoder->device->map_host_buffer(*context.queued_bitstream, MEMORY_ACCESS_READ_BIT);
 	*mapped_metadata = encoder->device->map_host_buffer(*context.queued_meta, MEMORY_ACCESS_READ_BIT);
-	*mapped_bitstream_size = context.queued_bitstream->get_create_info().size;
+	*mapped_bitstream_size = std::min(context.queued_bitstream->get_create_info().size,
+	                                  context.queued_bitstream_copied_size);
 	*mapped_metadata_size = context.queued_meta->get_create_info().size;
 
 	return PYROWAVE_SUCCESS;
